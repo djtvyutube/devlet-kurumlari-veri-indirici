@@ -26,6 +26,14 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 
 
+VARSAYILAN_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    )
+}
+
+
 def slug_baslik_coz(url: str) -> str:
     if not url:
         return ""
@@ -68,8 +76,61 @@ def deterministik_dosya_adi_olustur(orijinal_dosya_adi: str, pdf_url: str, pdf_k
     return f"{temiz_kok}{kategori_eki}{uzanti}"
 
 
-def ham_sayfa_verisini_cikar(driver) -> Tuple[Dict[str, Any], str]:
-    raw_html = driver.page_source or ""
+def pdf_dosya_adlarini_hesapla(pdf_kayit: Dict[str, Any]) -> Tuple[str, str]:
+    pdf_url = pdf_kayit["pdf_indirme_url"]
+    raw_filename = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(pdf_url).path))
+    raw_filename = re.sub(r'[\\/*?:"<>|\r\n\t]+', "_", raw_filename).strip()
+
+    if not raw_filename or not raw_filename.lower().endswith(".pdf"):
+        aday_isim = slug_baslik_coz(pdf_url) or slug_baslik_coz(pdf_kayit.get("rapor_detay_sayfasi_url", ""))
+        aday_isim = re.sub(r'[\\/*?:"<>|\s]+', "_", aday_isim).strip("_")
+        raw_filename = f"{aday_isim or 'rapor'}.pdf"
+
+    orijinal_dosya_adi = raw_filename
+    filename = deterministik_dosya_adi_olustur(orijinal_dosya_adi, pdf_url, pdf_kayit)
+    return orijinal_dosya_adi, filename
+
+
+def kaynak_html_diske_yaz(cikti_klasoru: str, filename: str, raw_html: Optional[str]) -> Optional[str]:
+    detay_html_dosya_adi = f"{filename}.source.html"
+    detay_html_dosya_yolu = os.path.join(cikti_klasoru, detay_html_dosya_adi)
+    if raw_html:
+        try:
+            tmp_html_yolu = f"{detay_html_dosya_yolu}.tmp"
+            with open(tmp_html_yolu, "w", encoding="utf-8") as hf:
+                hf.write(raw_html)
+            os.replace(tmp_html_yolu, detay_html_dosya_yolu)
+            return os.path.relpath(detay_html_dosya_yolu, cikti_klasoru).replace("\\", "/")
+        except Exception as he:
+            print(f"    [UYARI] Detay HTML kaynağı yazılamadı: {he}")
+    if os.path.exists(detay_html_dosya_yolu):
+        return os.path.relpath(detay_html_dosya_yolu, cikti_klasoru).replace("\\", "/")
+    return None
+
+
+def sunucu_ham_html_indir(url: str, headers: Optional[Dict[str, str]] = None) -> Optional[str]:
+    if not url:
+        return None
+    istek_headers = headers or VARSAYILAN_HEADERS
+    try:
+        req = urllib.request.Request(url, headers=istek_headers)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw_bytes = resp.read()
+            charset = resp.headers.get_content_charset() or "utf-8"
+            try:
+                return raw_bytes.decode(charset, errors="replace")
+            except LookupError:
+                return raw_bytes.decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+
+def ham_sayfa_verisini_cikar(driver, sayfa_url: Optional[str] = None, headers: Optional[Dict[str, str]] = None) -> Tuple[Dict[str, Any], str]:
+    hedef_url = sayfa_url or getattr(driver, "current_url", None)
+    raw_html = sunucu_ham_html_indir(hedef_url, headers=headers)
+    if not raw_html:
+        raw_html = driver.page_source or ""
+
     sayfa_title = driver.title
 
     meta_etiketleri: List[Dict[str, Optional[str]]] = []
@@ -116,7 +177,25 @@ def ham_sayfa_verisini_cikar(driver) -> Tuple[Dict[str, Any], str]:
     }, raw_html
 
 
-def pdf_baglantisi_mi(d_link, resolved_url: str) -> bool:
+def navigasyon_elemani_mi(driver, link_elem) -> bool:
+    try:
+        return bool(driver.execute_script(
+            "var el = arguments[0];"
+            "if (!el || !el.closest) return false;"
+            "return Boolean(el.closest('header, nav, footer, .navbar, .header, .footer, .top-bar, .topbar, .site-header, .site-footer, .main-menu, .menu, #header, #footer, #nav, #navbar'));",
+            link_elem
+        ))
+    except Exception:
+        return False
+
+
+def sayfa_icerik_linklerini_getir(driver) -> List[Any]:
+    tum_linkler = driver.find_elements(By.TAG_NAME, "a")
+    icerik_linkleri = [lnk for lnk in tum_linkler if not navigasyon_elemani_mi(driver, lnk)]
+    return icerik_linkleri
+
+
+def pdf_baglantisi_mi(d_link, resolved_url: str, detay_kalibi: str = "/reports/") -> bool:
     if not resolved_url:
         return False
 
@@ -133,6 +212,14 @@ def pdf_baglantisi_mi(d_link, resolved_url: str) -> bool:
     if ".pdf" in query_lower:
         return True
 
+    if "/reports/download/" in path_lower or "/report/download/" in path_lower or "/download/" in path_lower:
+        return True
+
+    if detay_kalibi:
+         base_kalip = detay_kalibi.strip("/")
+         if base_kalip and f"/{base_kalip.lower()}/download/" in path_lower:
+             return True
+
     try:
         type_attr = (d_link.get_attribute("type") or "").strip().lower()
         if type_attr == "application/pdf":
@@ -141,7 +228,7 @@ def pdf_baglantisi_mi(d_link, resolved_url: str) -> bool:
         download_attr = d_link.get_attribute("download")
         if download_attr is not None:
             dl_lower = download_attr.strip().lower()
-            if dl_lower.endswith(".pdf") or "/download/" in path_lower or "/files/" in path_lower or "/uploads/" in path_lower:
+            if not dl_lower or dl_lower.endswith(".pdf") or "/files/" in path_lower or "/uploads/" in path_lower:
                 return True
     except Exception:
         pass
@@ -198,7 +285,15 @@ class HataKaydedici:
     def _yaz(self, veri: Dict[str, Any]):
         _save_json_atomic(self.hata_dosyasi, veri)
 
-    def kategori_hatasi_ekle(self, url: str, sayfa_no: int, hata_mesaji: str, kat_bilgi: Optional[Dict[str, Any]] = None):
+    def kategori_hatasi_ekle(
+        self,
+        url: str,
+        sayfa_no: int,
+        hata_mesaji: str,
+        kat_bilgi: Optional[Dict[str, Any]] = None,
+        sonraki_sayfalari_tara: bool = False,
+        toplam_sayfa: Optional[int] = None
+    ):
         veri = self._oku()
         key = f"{url}#page={sayfa_no}"
         mevcut = veri["kategori_hatalari"].get(key, {})
@@ -206,6 +301,8 @@ class HataKaydedici:
             "url": url,
             "sayfa_no": sayfa_no,
             "kategori_bilgisi": kat_bilgi or mevcut.get("kategori_bilgisi"),
+            "sonraki_sayfalari_tara": bool(sonraki_sayfalari_tara or mevcut.get("sonraki_sayfalari_tara")),
+            "toplam_sayfa": toplam_sayfa if toplam_sayfa is not None else mevcut.get("toplam_sayfa"),
             "hata_nedeni": hata_mesaji,
             "deneme_sayisi": mevcut.get("deneme_sayisi", 0) + 1,
             "son_deneme_utc": datetime.now(timezone.utc).isoformat()
@@ -336,16 +433,7 @@ def tek_pdf_indir_ve_kaydet(
     sira_bilgisi: str = ""
 ) -> Optional[Dict[str, Any]]:
     pdf_url = pdf_kayit["pdf_indirme_url"]
-    raw_filename = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(pdf_url).path))
-    raw_filename = re.sub(r'[\\/*?:"<>|\r\n\t]+', "_", raw_filename).strip()
-
-    if not raw_filename or not raw_filename.lower().endswith(".pdf"):
-        aday_isim = slug_baslik_coz(pdf_kayit.get("rapor_detay_sayfasi_url", ""))
-        aday_isim = re.sub(r'[\\/*?:"<>|\s]+', "_", aday_isim).strip("_")
-        raw_filename = f"{aday_isim or 'rapor'}.pdf"
-
-    orijinal_dosya_adi = raw_filename
-    filename = deterministik_dosya_adi_olustur(orijinal_dosya_adi, pdf_url, pdf_kayit)
+    orijinal_dosya_adi, filename = pdf_dosya_adlarini_hesapla(pdf_kayit)
 
     dosya_yolu = os.path.join(cikti_klasoru, filename)
     gecici_dosya_yolu = f"{dosya_yolu}.part"
@@ -353,8 +441,15 @@ def tek_pdf_indir_ve_kaydet(
     metadata_dosya_yolu = os.path.join(cikti_klasoru, metadata_dosya_adi)
 
     detay_html_icerik = pdf_kayit.get("_detay_raw_html")
-    detay_html_dosya_adi = f"{filename}.source.html"
-    detay_html_dosya_yolu = os.path.join(cikti_klasoru, detay_html_dosya_adi)
+    kaydedilen_html_dosyasi = kaynak_html_diske_yaz(cikti_klasoru, filename, detay_html_icerik)
+    if not kaydedilen_html_dosyasi and pdf_kayit.get("detay_sayfasi_ham_html_dosyasi"):
+        aday_html_yol = os.path.join(cikti_klasoru, pdf_kayit["detay_sayfasi_ham_html_dosyasi"])
+        if os.path.exists(aday_html_yol):
+            kaydedilen_html_dosyasi = pdf_kayit["detay_sayfasi_ham_html_dosyasi"]
+    if not kaydedilen_html_dosyasi and pdf_kayit.get("rapor_detay_sayfasi_url"):
+        indirilen_html = sunucu_ham_html_indir(pdf_kayit["rapor_detay_sayfasi_url"], headers=headers)
+        if indirilen_html:
+            kaydedilen_html_dosyasi = kaynak_html_diske_yaz(cikti_klasoru, filename, indirilen_html)
 
     goreli_dosya_yolu = os.path.relpath(dosya_yolu, cikti_klasoru).replace("\\", "/")
 
@@ -421,17 +516,6 @@ def tek_pdf_indir_ve_kaydet(
 
             os.replace(gecici_dosya_yolu, dosya_yolu)
 
-            kaydedilen_html_dosyasi = None
-            if detay_html_icerik:
-                try:
-                    with open(detay_html_dosya_yolu, "w", encoding="utf-8") as hf:
-                        hf.write(detay_html_icerik)
-                    kaydedilen_html_dosyasi = os.path.relpath(detay_html_dosya_yolu, cikti_klasoru).replace("\\", "/")
-                except Exception as he:
-                    print(f"    [UYARI] Detay HTML kaynağı yazılamadı: {he}")
-            elif os.path.exists(detay_html_dosya_yolu):
-                kaydedilen_html_dosyasi = os.path.relpath(detay_html_dosya_yolu, cikti_klasoru).replace("\\", "/")
-
             temiz_kayit = {k: v for k, v in pdf_kayit.items() if k != "_detay_raw_html"}
 
             tam_metadata = {
@@ -497,6 +581,8 @@ def tek_pdf_indir_ve_kaydet(
                 time.sleep(3 * deneme)
 
     temiz_kayit = {k: v for k, v in pdf_kayit.items() if k != "_detay_raw_html"}
+    if kaydedilen_html_dosyasi:
+        temiz_kayit["detay_sayfasi_ham_html_dosyasi"] = kaydedilen_html_dosyasi
     print(f"    -> [HATA KAYDI] {filename} ({pdf_url}) indirilemedi, hata.json'a kaydediliyor.")
     hata_kaydedici.indirme_hatasi_ekle(
         pdf_url=pdf_url,
@@ -521,15 +607,13 @@ def raporlari_tara_ve_indir(
 
     hata_kaydedici = HataKaydedici(cikti_klasoru)
     tum_metadatalar: List[Dict[str, Any]] = []
+    headers = dict(VARSAYILAN_HEADERS)
 
     chrome_options = Options()
     chrome_options.add_argument("--headless=new")
     chrome_options.add_argument("--disable-gpu")
     chrome_options.add_argument("--no-sandbox")
-    chrome_options.add_argument(
-        "User-Agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    )
+    chrome_options.add_argument(f"User-Agent={headers['User-Agent']}")
 
     driver = webdriver.Chrome(options=chrome_options)
     taranacak_kategoriler: Dict[str, Dict[str, Any]] = {}
@@ -546,7 +630,13 @@ def raporlari_tara_ve_indir(
             except Exception as e:
                 err_msg = f"{type(e).__name__}: {e}"
                 print(f"  [-] Ana kategori açılamadı ({ana_url}): {err_msg}")
-                hata_kaydedici.kategori_hatasi_ekle(ana_url, 1, err_msg)
+                hata_kaydedici.kategori_hatasi_ekle(
+                    ana_url,
+                    1,
+                    err_msg,
+                    sonraki_sayfalari_tara=True,
+                    toplam_sayfa=toplam_sayfa
+                )
                 continue
 
             ana_baslik = driver.title or slug_baslik_coz(ana_url)
@@ -556,7 +646,7 @@ def raporlari_tara_ve_indir(
                 "kategori_adi": slug_baslik_coz(ana_url) or ana_baslik,
             }
 
-            links = driver.find_elements(By.TAG_NAME, "a")
+            links = sayfa_icerik_linklerini_getir(driver)
             for link in links:
                 try:
                     href = link.get_attribute("href")
@@ -584,6 +674,8 @@ def raporlari_tara_ve_indir(
         for kat_url, kat_bilgi in taranacak_kategoriler.items():
             sayfa = 1
             kategori_gorulen_urls = set()
+            ardisik_sayfa_hatasi = 0
+
             while True:
                 if toplam_sayfa is not None and toplam_sayfa > 0 and sayfa > toplam_sayfa:
                     break
@@ -607,8 +699,8 @@ def raporlari_tara_ve_indir(
                     driver.get(current_url)
                     time.sleep(3)
 
-                    sayfa_meta, sayfa_raw_html = ham_sayfa_verisini_cikar(driver)
-                    links = driver.find_elements(By.TAG_NAME, "a")
+                    sayfa_meta, sayfa_raw_html = ham_sayfa_verisini_cikar(driver, sayfa_url=current_url, headers=headers)
+                    links = sayfa_icerik_linklerini_getir(driver)
                     bulunan_yeni = 0
                     kategori_ici_yeni = 0
 
@@ -622,13 +714,13 @@ def raporlari_tara_ve_indir(
 
                         tam_url = urllib.parse.urljoin(current_url, href)
 
-                        if pdf_baglantisi_mi(link, tam_url):
+                        if pdf_baglantisi_mi(link, tam_url, detay_kalibi=detay_kalibi):
                             if tam_url not in kategori_gorulen_urls:
                                 kategori_gorulen_urls.add(tam_url)
                                 kategori_ici_yeni += 1
                             if tam_url not in gorulen_pdf_urls:
                                 gorulen_pdf_urls.add(tam_url)
-                                dogrudan_pdf_kayitlari.append({
+                                yeni_kayit = {
                                     "kaynak_domain": parsed_url.netloc,
                                     "ana_giris_url": kat_bilgi["ana_kaynak_url"],
                                     "kategori_url": kat_url,
@@ -643,7 +735,12 @@ def raporlari_tara_ve_indir(
                                     "indirme_link_title_attr": link.get_attribute("title"),
                                     "belge_bilgisi": sayfa_meta,
                                     "_detay_raw_html": sayfa_raw_html,
-                                })
+                                }
+                                _, hedef_fname = pdf_dosya_adlarini_hesapla(yeni_kayit)
+                                kaydedilen_html = kaynak_html_diske_yaz(cikti_klasoru, hedef_fname, sayfa_raw_html)
+                                if kaydedilen_html:
+                                    yeni_kayit["detay_sayfasi_ham_html_dosyasi"] = kaydedilen_html
+                                dogrudan_pdf_kayitlari.append(yeni_kayit)
                                 bulunan_yeni += 1
                             continue
 
@@ -667,6 +764,7 @@ def raporlari_tara_ve_indir(
                                 }
                                 bulunan_yeni += 1
 
+                    ardisik_sayfa_hatasi = 0
                     hata_kaydedici.kategori_hatasi_sil(kat_url, sayfa)
 
                     if kategori_ici_yeni > 0:
@@ -679,9 +777,37 @@ def raporlari_tara_ve_indir(
                         break
                 except Exception as e:
                     err_msg = f"{type(e).__name__}: {e}"
-                    print(f"  [-] Kategori sayfası taranamadı ({current_url}): {err_msg}")
-                    hata_kaydedici.kategori_hatasi_ekle(kat_url, sayfa, err_msg, kat_bilgi=kat_bilgi)
-                    break
+                    ardisik_sayfa_hatasi += 1
+                    sonraki_sayfa_var = (toplam_sayfa is None) or (sayfa < toplam_sayfa)
+                    if ardisik_sayfa_hatasi < 3 and sonraki_sayfa_var:
+                        print(
+                            f"  [-] Kategori sayfası taranamadı ({current_url}): {err_msg} -> "
+                            f"hata.json'a kaydedildi, sayfa {sayfa + 1} ile devam ediliyor."
+                        )
+                        hata_kaydedici.kategori_hatasi_ekle(
+                            kat_url,
+                            sayfa,
+                            err_msg,
+                            kat_bilgi=kat_bilgi,
+                            sonraki_sayfalari_tara=False,
+                            toplam_sayfa=toplam_sayfa
+                        )
+                        sayfa += 1
+                        continue
+                    else:
+                        print(
+                            f"  [-] Kategori sayfası ardışık hata nedeniyle durduruldu ({current_url}): {err_msg} -> "
+                            f"Kalan sayfalar retry ile taranmak üzere hata.json'a kaydedildi."
+                        )
+                        hata_kaydedici.kategori_hatasi_ekle(
+                            kat_url,
+                            sayfa,
+                            err_msg,
+                            kat_bilgi=kat_bilgi,
+                            sonraki_sayfalari_tara=True,
+                            toplam_sayfa=toplam_sayfa
+                        )
+                        break
 
         print(
             f"\n[*] Toplam {len(rapor_kayitlari)} adet rapor detay sayfası ve "
@@ -696,8 +822,8 @@ def raporlari_tara_ve_indir(
                 driver.get(rapor_url)
                 time.sleep(2)
 
-                sayfa_meta, raw_html = ham_sayfa_verisini_cikar(driver)
-                detay_links = driver.find_elements(By.TAG_NAME, "a")
+                sayfa_meta, raw_html = ham_sayfa_verisini_cikar(driver, sayfa_url=rapor_url, headers=headers)
+                detay_links = sayfa_icerik_linklerini_getir(driver)
                 bulunan_pdf_sayisi = 0
 
                 for d_link in detay_links:
@@ -709,7 +835,7 @@ def raporlari_tara_ve_indir(
                         continue
 
                     pdf_url = urllib.parse.urljoin(rapor_url, d_href)
-                    if pdf_baglantisi_mi(d_link, pdf_url):
+                    if pdf_baglantisi_mi(d_link, pdf_url, detay_kalibi=detay_kalibi):
                         if pdf_url not in gorulen_pdf_urls:
                             gorulen_pdf_urls.add(pdf_url)
                             kayit = {
@@ -720,6 +846,10 @@ def raporlari_tara_ve_indir(
                                 "belge_bilgisi": sayfa_meta,
                                 "_detay_raw_html": raw_html,
                             }
+                            _, hedef_fname = pdf_dosya_adlarini_hesapla(kayit)
+                            kaydedilen_html = kaynak_html_diske_yaz(cikti_klasoru, hedef_fname, raw_html)
+                            if kaydedilen_html:
+                                kayit["detay_sayfasi_ham_html_dosyasi"] = kaydedilen_html
                             gercek_pdf_kayitlari.append(kayit)
                             bulunan_pdf_sayisi += 1
 
@@ -735,13 +865,6 @@ def raporlari_tara_ve_indir(
 
         print(f"\n[*] Toplam {len(gercek_pdf_kayitlari)} adet PDF bağlantısı tespit edildi.")
         print("[*] İndirme işlemi başlatılıyor...\n")
-
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            )
-        }
 
         for i, pdf_kayit in enumerate(gercek_pdf_kayitlari):
             sira_str = f"[{i+1}/{len(gercek_pdf_kayitlari)}]"

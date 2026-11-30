@@ -94,9 +94,11 @@ class DanistayScraper2:
             pass
         self.session = self._create_session()
 
-    def _check_security_block(self, status_code: int, text: str) -> bool:
+    def _check_security_block(self, status_code: int, text: str, content_type: str = "") -> bool:
         if status_code in (403, 429):
             return True
+        if status_code == 200 and "json" in (content_type or "").lower():
+            return False
         low = text.lower()
         guvenlik_kelimeleri = [
             "captcha", "recaptcha", "hcaptcha", "turnstile", "cf-ray",
@@ -144,6 +146,7 @@ class DanistayScraper2:
                 CREATE TABLE IF NOT EXISTS hatali_sayfalar (
                     tarih TEXT,
                     sayfa INTEGER,
+                    sayfa_boyutu INTEGER,
                     hata_nedeni TEXT,
                     http_kodu INTEGER,
                     yanit_govdesi TEXT,
@@ -156,7 +159,8 @@ class DanistayScraper2:
                 "ALTER TABLE hatali_kararlar ADD COLUMN arama_kunyesi TEXT",
                 "ALTER TABLE hatali_kararlar ADD COLUMN http_kodu INTEGER",
                 "ALTER TABLE hatali_kararlar ADD COLUMN yanit_govdesi TEXT",
-                "ALTER TABLE hatali_kararlar ADD COLUMN kalici_hata INTEGER DEFAULT 0"
+                "ALTER TABLE hatali_kararlar ADD COLUMN kalici_hata INTEGER DEFAULT 0",
+                "ALTER TABLE hatali_sayfalar ADD COLUMN sayfa_boyutu INTEGER"
             ]:
                 try:
                     c.execute(col_def)
@@ -328,7 +332,14 @@ class DanistayScraper2:
                 del hata_data["eksik_gunler"][date_str]
                 self._save_hata_json(hata_data)
 
-    def record_incomplete_day(self, date_str: str, reason: str, expected_total: int = 0, processed_count: int = 0):
+    def record_incomplete_day(
+        self,
+        date_str: str,
+        reason: str,
+        expected_total: int = 0,
+        processed_count: int = 0,
+        untracked_failure: bool = False
+    ):
         hata_data = self._load_hata_json()
         existing = hata_data["eksik_gunler"].get(date_str, {})
         hata_data["eksik_gunler"][date_str] = {
@@ -336,6 +347,8 @@ class DanistayScraper2:
             "neden": reason,
             "beklenen_toplam": expected_total,
             "islenen_karar": processed_count,
+            "sayfa_boyutu": self.page_size,
+            "kayitsiz_eksik_var": bool(untracked_failure or existing.get("kayitsiz_eksik_var")),
             "deneme_sayisi": existing.get("deneme_sayisi", 0) + 1,
             "son_deneme": datetime.now().isoformat()
         }
@@ -417,26 +430,34 @@ class DanistayScraper2:
                 del hata_data["hatali_kararlar"][str(dec_id)]
                 self._save_hata_json(hata_data)
 
-    def record_failed_search_page(self, date_str: str, page: int, error_info: Dict[str, Any]):
+    def record_failed_search_page(
+        self,
+        date_str: str,
+        page: int,
+        error_info: Dict[str, Any],
+        page_size: Optional[int] = None
+    ):
         now_iso = datetime.now().isoformat()
         reason = error_info.get("error_msg") or "Arama sayfasi alinamadi"
         status_code = error_info.get("status_code")
         response_text = error_info.get("response_text")
+        eff_page_size = int(page_size if page_size is not None else self.page_size)
 
         with sqlite3.connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute("""
                 INSERT INTO hatali_sayfalar (
-                    tarih, sayfa, hata_nedeni, http_kodu, yanit_govdesi, deneme_sayisi, son_deneme
+                    tarih, sayfa, sayfa_boyutu, hata_nedeni, http_kodu, yanit_govdesi, deneme_sayisi, son_deneme
                 )
-                VALUES (?, ?, ?, ?, ?, 1, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
                 ON CONFLICT(tarih, sayfa) DO UPDATE SET
                     deneme_sayisi = deneme_sayisi + 1,
+                    sayfa_boyutu = COALESCE(excluded.sayfa_boyutu, hatali_sayfalar.sayfa_boyutu),
                     hata_nedeni = excluded.hata_nedeni,
                     http_kodu = excluded.http_kodu,
                     yanit_govdesi = excluded.yanit_govdesi,
                     son_deneme = excluded.son_deneme
-            """, (date_str, page, reason, status_code, response_text, now_iso))
+            """, (date_str, page, eff_page_size, reason, status_code, response_text, now_iso))
             conn.commit()
 
         hata_data = self._load_hata_json()
@@ -446,6 +467,7 @@ class DanistayScraper2:
         hata_data["hatali_sayfalar"][key] = {
             "tarih": date_str,
             "sayfa": page,
+            "sayfa_boyutu": eff_page_size,
             "hata_nedeni": reason,
             "http_kodu": status_code,
             "exception": error_info.get("exception"),
@@ -474,12 +496,29 @@ class DanistayScraper2:
         end_utc = dt.strftime("%Y-%m-%dT20:59:59.999Z")
         return start_utc, end_utc
 
+    def _is_metadata_success(self, data: Dict[str, Any]) -> Tuple[bool, str]:
+        if not isinstance(data, dict):
+            return False, "Yanıt JSON nesnesi (dict) değil"
+        meta = data.get("metadata")
+        if not isinstance(meta, dict):
+            return False, "Yanıtta 'metadata' alanı bulunamadı veya geçersiz"
+        fmty = str(meta.get("FMTY") or "").upper()
+        if fmty and fmty != "SUCCESS":
+            fmc = meta.get("FMC")
+            fmte = meta.get("FMTE")
+            return False, f"API metadata başarısız (FMTY={fmty}, FMC={fmc}, FMTE={fmte})"
+        if not fmty:
+            return False, "API yanıtında metadata.FMTY başarı alanı eksik"
+        return True, ""
+
     def fetch_search_page(
         self,
         dt: datetime,
         current_page: int,
-        max_attempts: int = 5
+        max_attempts: int = 5,
+        page_size: Optional[int] = None
     ) -> Tuple[bool, Optional[Dict[str, Any]], Dict[str, Any]]:
+        eff_page_size = int(page_size if page_size is not None else self.page_size)
         start_utc, end_utc = self._gunluk_tarih_utc(dt)
         payload = {
             "data": {
@@ -495,7 +534,7 @@ class DanistayScraper2:
                 "kararTarihiEnd": end_utc,
                 "sortFieldKod": 0,
                 "sortDirection": "DESC",
-                "pageSize": self.page_size,
+                "pageSize": eff_page_size,
                 "pageNumber": current_page,
                 "andKelimeler": [],
                 "orKelimeler": [],
@@ -517,8 +556,9 @@ class DanistayScraper2:
                 last_error["status_code"] = resp.status_code
                 last_error["response_text"] = resp.text
                 last_error["exception"] = None
+                ct = resp.headers.get("Content-Type", "")
 
-                if self._check_security_block(resp.status_code, resp.text):
+                if self._check_security_block(resp.status_code, resp.text, content_type=ct):
                     bekleme = min(60, 8 * attempt)
                     msg = f"Erişim sınırı / Güvenlik engeli [HTTP {resp.status_code}] | Yanıt: {resp.text}"
                     last_error["error_msg"] = msg
@@ -530,9 +570,9 @@ class DanistayScraper2:
                     time.sleep(bekleme)
                     continue
 
-                if "json" not in resp.headers.get("Content-Type", "").lower():
+                if "json" not in ct.lower():
                     bekleme = min(60, 10 * attempt)
-                    msg = f"JSON olmayan yanıt [HTTP {resp.status_code}, Content-Type: {resp.headers.get('Content-Type')}] | Yanıt: {resp.text}"
+                    msg = f"JSON olmayan yanıt [HTTP {resp.status_code}, Content-Type: {ct}] | Yanıt: {resp.text}"
                     last_error["error_msg"] = msg
                     logger.warning(
                         f"Arama ({date_str} sf {current_page}) - {msg}. "
@@ -544,10 +584,20 @@ class DanistayScraper2:
 
                 if resp.status_code == 200:
                     data = resp.json()
-                    if isinstance(data, dict) and "data" in data and data.get("data") is not None:
+                    meta_ok, meta_err = self._is_metadata_success(data)
+                    data_obj = data.get("data") if isinstance(data, dict) else None
+                    if (
+                        meta_ok
+                        and isinstance(data_obj, dict)
+                        and "total" in data_obj
+                        and isinstance(data_obj.get("total"), int)
+                        and "emsalKararList" in data_obj
+                        and isinstance(data_obj.get("emsalKararList"), list)
+                    ):
                         return True, data, {}
                     else:
-                        msg = f"HTTP 200 ancak 'data' alanı eksik veya boş: {resp.text}"
+                        detay_neden = meta_err or "'data.total' veya 'data.emsalKararList' alanı eksik/boş"
+                        msg = f"HTTP 200 ancak geçersiz arama yanıtı ({detay_neden}): {resp.text}"
                         last_error["error_msg"] = msg
                         logger.warning(f"Arama ({date_str} sf {current_page}, deneme {attempt}/{max_attempts}) - {msg}")
                 else:
@@ -579,7 +629,8 @@ class DanistayScraper2:
             "status_code": None,
             "error_msg": "Bilinmeyen hata",
             "exception": None,
-            "response_text": None
+            "response_text": None,
+            "kalici_hata": False
         }
 
         for attempt in range(1, max_attempts + 1):
@@ -588,8 +639,9 @@ class DanistayScraper2:
                 last_error["status_code"] = resp.status_code
                 last_error["response_text"] = resp.text
                 last_error["exception"] = None
+                ct = resp.headers.get("Content-Type", "")
 
-                if self._check_security_block(resp.status_code, resp.text):
+                if self._check_security_block(resp.status_code, resp.text, content_type=ct):
                     bekleme = min(60, 6 * attempt)
                     msg = f"Erişim sınırı / Güvenlik engeli [HTTP {resp.status_code}] | Yanıt: {resp.text}"
                     last_error["error_msg"] = msg
@@ -601,9 +653,9 @@ class DanistayScraper2:
                     time.sleep(bekleme)
                     continue
 
-                if "json" not in resp.headers.get("Content-Type", "").lower():
+                if "json" not in ct.lower():
                     bekleme = min(60, 8 * attempt)
-                    msg = f"JSON olmayan yanıt [HTTP {resp.status_code}, Content-Type: {resp.headers.get('Content-Type')}] | Yanıt: {resp.text}"
+                    msg = f"JSON olmayan yanıt [HTTP {resp.status_code}, Content-Type: {ct}] | Yanıt: {resp.text}"
                     last_error["error_msg"] = msg
                     logger.warning(
                         f"Detay (ID: {doc_id}) - {msg}. "
@@ -615,14 +667,16 @@ class DanistayScraper2:
 
                 if resp.status_code == 200:
                     res = resp.json()
-                    if isinstance(res, dict) and "data" in res and res.get("data") is not None:
+                    meta_ok, meta_err = self._is_metadata_success(res)
+                    if meta_ok and isinstance(res, dict) and "data" in res and res.get("data") is not None:
                         return True, res, {}
                     else:
-                        msg = f"HTTP 200 ancak API 'data' alanı boş [Kalıcı Hata]: {resp.text}"
+                        detay_neden = meta_err or "API 'data' alanı boş (null)"
+                        msg = f"HTTP 200 ancak geçersiz detay yanıtı ({detay_neden}): {resp.text}"
                         last_error["error_msg"] = msg
-                        last_error["kalici_hata"] = True
+                        last_error["kalici_hata"] = False
                         logger.warning(f"Detay (ID: {doc_id}, deneme {attempt}/{max_attempts}) - {msg}")
-                        if attempt >= 2:
+                        if attempt >= 3:
                             return False, None, last_error
                 elif resp.status_code == 404:
                     msg = f"Karar detayı bulunamadı [HTTP 404 - Kalıcı Hata] | Yanıt: {resp.text}"
@@ -656,7 +710,11 @@ class DanistayScraper2:
         date_str: str,
         doc_id_fallback: str = ""
     ) -> Optional[str]:
-        doc_id = str((karar_obj or {}).get("documentId") or doc_id_fallback)
+        raw_id = (karar_obj or {}).get("documentId") if isinstance(karar_obj, dict) else None
+        doc_id = str(raw_id if raw_id is not None and str(raw_id).strip() not in ("", "None") else doc_id_fallback).strip()
+        if not doc_id or doc_id == "None":
+            return None
+
         parts = date_str.split("-") if date_str and "-" in date_str else []
         if len(parts) >= 3 and parts[0].isdigit():
             y, m, d = parts[0], parts[1], parts[2]
@@ -672,12 +730,52 @@ class DanistayScraper2:
             data_sec = detay_obj.get("data")
             if isinstance(data_sec, dict) and "content" in data_sec:
                 b64_str = data_sec.get("content") or ""
-                decoded_html = ""
-                if b64_str:
+                if not b64_str:
+                    b64_err = {
+                        "status_code": 200,
+                        "error_msg": "Base64 içerik alanı ('data.content') boş geldi",
+                        "exception": "ValueError: empty base64 content",
+                        "response_text": json.dumps(detay_obj, ensure_ascii=False),
+                        "kalici_hata": False
+                    }
+                    logger.error(f"[HATA] Karar Base64 içeriği boş (ID: {doc_id}) -> hata.json'a kaydediliyor.")
+                    self.record_failed_decision(doc_id, date_str, b64_err, karar_obj=karar_obj)
+                    return None
+
+                try:
+                    raw_bytes = base64.b64decode(b64_str, validate=True)
+                except Exception:
                     try:
-                        decoded_html = base64.b64decode(b64_str).decode("utf-8", errors="ignore")
-                    except Exception:
-                        decoded_html = ""
+                        padding = (4 - (len(b64_str.strip()) % 4)) % 4
+                        raw_bytes = base64.b64decode(b64_str.strip() + ("=" * padding))
+                    except Exception as b64_exc:
+                        exc_str = f"{type(b64_exc).__name__}: {b64_exc}"
+                        b64_err = {
+                            "status_code": 200,
+                            "error_msg": f"Base64 çözme (b64decode) hatası: {exc_str}",
+                            "exception": exc_str,
+                            "response_text": json.dumps(detay_obj, ensure_ascii=False),
+                            "kalici_hata": False
+                        }
+                        logger.error(f"[HATA] Karar Base64 çözülemedi (ID: {doc_id}): {exc_str} -> hata.json'a kaydediliyor.")
+                        self.record_failed_decision(doc_id, date_str, b64_err, karar_obj=karar_obj)
+                        return None
+
+                try:
+                    decoded_html = raw_bytes.decode("utf-8", errors="strict")
+                except UnicodeDecodeError as ude:
+                    exc_str = f"{type(ude).__name__}: {ude}"
+                    b64_err = {
+                        "status_code": 200,
+                        "error_msg": f"Base64 içeriği geçerli UTF-8 olarak çözülemedi: {exc_str}",
+                        "exception": exc_str,
+                        "response_text": json.dumps(detay_obj, ensure_ascii=False),
+                        "kalici_hata": False
+                    }
+                    logger.error(f"[HATA] Karar Base64 UTF-8 decode hatası (ID: {doc_id}): {exc_str} -> hata.json'a kaydediliyor.")
+                    self.record_failed_decision(doc_id, date_str, b64_err, karar_obj=karar_obj)
+                    return None
+
                 data_sec["content_html"] = decoded_html
 
         record = {
@@ -693,6 +791,194 @@ class DanistayScraper2:
         self.record_decision_to_db(doc_id, date_str, y, m, d, file_path)
         self.remove_failed_decision(doc_id)
         return file_path
+
+    def process_day(
+        self,
+        current_dt: datetime,
+        max_karar: Optional[int] = None,
+        current_total: int = 0
+    ) -> Tuple[int, bool]:
+        date_str = current_dt.strftime("%Y-%m-%d")
+        day_success = True
+        untracked_failure = False
+        page = 1
+        day_total_saved = 0
+        day_processed_count = 0
+        day_records_count = 0
+        total_pages = None
+        consecutive_page_failures = 0
+
+        while True:
+            if total_pages is not None and page > total_pages:
+                break
+
+            success, search_resp, page_err = self.fetch_search_page(
+                current_dt, page, max_attempts=5, page_size=self.page_size
+            )
+            if not success or not search_resp:
+                day_success = False
+                consecutive_page_failures += 1
+                logger.error(
+                    f"[HATA] {date_str} - Sayfa {page} 5 denemede alınamadı! "
+                    f"Hata: {page_err.get('error_msg')} | HTTP: {page_err.get('status_code')} | "
+                    f"Yanıt: {page_err.get('response_text')}"
+                )
+                self.record_failed_search_page(date_str, page, page_err, page_size=self.page_size)
+
+                if total_pages is not None and page < total_pages:
+                    logger.warning(f"{date_str} - Sayfa {page} atlanıyor, sıradaki sayfaya ({page + 1}/{total_pages}) geçiliyor...")
+                    page += 1
+                    time.sleep(1)
+                    continue
+                elif total_pages is None and consecutive_page_failures < 3:
+                    logger.warning(f"{date_str} - Sayfa {page} alınamadı (toplam sayfa bilinmiyor), sayfa {page + 1} deneniyor...")
+                    page += 1
+                    time.sleep(1)
+                    continue
+                else:
+                    logger.warning(f"{date_str} günü için kalan sayfalar alınamadı, sonraki güne geçiliyor.")
+                    break
+
+            consecutive_page_failures = 0
+            self.remove_failed_search_page(date_str, page)
+
+            meta_ok, meta_err = self._is_metadata_success(search_resp)
+            veri = search_resp.get("data") if isinstance(search_resp, dict) else None
+            if (
+                not meta_ok
+                or not isinstance(veri, dict)
+                or "total" not in veri
+                or not isinstance(veri.get("total"), int)
+                or "emsalKararList" not in veri
+                or not isinstance(veri.get("emsalKararList"), list)
+            ):
+                day_success = False
+                err_info = {
+                    "status_code": 200,
+                    "error_msg": f"Geçersiz arama yanıtı ({meta_err or 'data.total / emsalKararList eksik'})",
+                    "exception": None,
+                    "response_text": json.dumps(search_resp, ensure_ascii=False)
+                }
+                logger.error(f"[HATA] {date_str} - Sayfa {page}: {err_info['error_msg']}")
+                self.record_failed_search_page(date_str, page, err_info, page_size=self.page_size)
+                break
+
+            karar_listesi = veri["emsalKararList"]
+            total_in_day = veri["total"]
+
+            if total_in_day > 0:
+                day_records_count = total_in_day
+                total_pages = (total_in_day + self.page_size - 1) // self.page_size
+
+            if total_in_day == 0 or not karar_listesi:
+                if page == 1 and total_in_day == 0:
+                    logger.info(f"{date_str}: Bu tarihe ait karar bulunamadı (0 karar).")
+                elif total_in_day > 0 and not karar_listesi:
+                    day_success = False
+                    untracked_failure = True
+                break
+
+            logger.info(
+                f"{date_str} - Sayfa {page}/{total_pages or '?'}: "
+                f"{len(karar_listesi)} karar bulundu (Günün Toplamı: {total_in_day})"
+            )
+
+            for item_idx, karar in enumerate(karar_listesi):
+                raw_id = karar.get("documentId") if isinstance(karar, dict) else None
+                doc_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() not in ("", "None") else ""
+                if not doc_id:
+                    synthetic_id = f"IDSIZ_{date_str}_p{page}_i{item_idx}"
+                    missing_err = {
+                        "status_code": 200,
+                        "error_msg": f"Arama sonucunda karar 'documentId' alanı boş veya eksik (Sayfa {page}, Sıra {item_idx})",
+                        "exception": None,
+                        "response_text": json.dumps(karar, ensure_ascii=False) if isinstance(karar, dict) else str(karar),
+                        "kalici_hata": False
+                    }
+                    logger.error(f"[HATA] {date_str}: {missing_err['error_msg']}")
+                    self.record_failed_decision(synthetic_id, date_str, missing_err, karar_obj=karar if isinstance(karar, dict) else None)
+                    day_success = False
+                    untracked_failure = True
+                    continue
+
+                if doc_id in self.downloaded_ids:
+                    day_processed_count += 1
+                    continue
+
+                detay_ok, detay_resp, detay_err = self.fetch_decision_detail(doc_id)
+                if not detay_ok or not detay_resp:
+                    logger.error(
+                        f"[HATA] Karar detayı alınamadı (ID: {doc_id}) | "
+                        f"Hata: {detay_err.get('error_msg')} | "
+                        f"HTTP: {detay_err.get('status_code')} | "
+                        f"Yanıt: {detay_err.get('response_text')}"
+                    )
+                    self.record_failed_decision(doc_id, date_str, detay_err, karar_obj=karar)
+                    day_success = False
+                    continue
+
+                saved_path = self.save_decision_file(karar, detay_resp, date_str)
+                if saved_path:
+                    day_total_saved += 1
+                    day_processed_count += 1
+                    esas_no = karar.get("esasNo", "")
+                    karar_no = karar.get("kararNo", "")
+                    logger.info(
+                        f"  [{day_processed_count}/{total_in_day}] Karar kaydedildi: "
+                        f"ID {doc_id} | {esas_no} | {karar_no}"
+                    )
+                else:
+                    day_success = False
+
+                if max_karar and (current_total + day_total_saved) >= max_karar:
+                    logger.info(f"Belirtilen indirme limitine ({max_karar}) ulaşıldı.")
+                    if day_success and day_processed_count >= total_in_day:
+                        self.mark_day_completed(date_str, total_in_day)
+                    return day_total_saved, True
+
+                time.sleep(self.delay)
+
+            if day_processed_count >= total_in_day:
+                break
+            if total_pages is not None and page >= total_pages:
+                break
+            if len(karar_listesi) < self.page_size and (total_pages is None or page >= total_pages):
+                break
+
+            page += 1
+            time.sleep(0.5)
+
+        if day_records_count > 0 and day_processed_count < day_records_count:
+            if day_success:
+                untracked_failure = True
+            neden = (
+                f"API toplam {day_records_count} karar bildirdi ancak "
+                f"{day_processed_count} karar işlenebildi (Yeni indirilen: {day_total_saved})."
+            )
+            logger.warning(f"[UYARI] {date_str}: {neden} Gün tamamlandı olarak işaretlenmiyor.")
+            self.record_incomplete_day(
+                date_str, neden, day_records_count, day_processed_count, untracked_failure=untracked_failure
+            )
+            day_success = False
+        elif not day_success:
+            neden = "Gün içinde alınamayan arama sayfası veya indirilemeyen karar detayı mevcut."
+            self.record_incomplete_day(
+                date_str, neden, day_records_count, day_processed_count, untracked_failure=untracked_failure
+            )
+
+        if day_success:
+            self.mark_day_completed(date_str, day_records_count)
+            logger.info(
+                f"{date_str} tamamlandı. (Yeni indirilen: {day_total_saved}, "
+                f"Gün toplamı: {day_processed_count}/{day_records_count})"
+            )
+        else:
+            logger.warning(
+                f"{date_str} bazı hatalı kararlar veya eksik sayfalar nedeniyle tam tamamlanamadı. "
+                f"Hatalar '{self.hata_json_path}' dosyasına ve veritabanına kaydedildi."
+            )
+
+        return day_total_saved, False
 
     def scrape(self, max_karar: Optional[int] = None):
         logger.info("=" * 70)
@@ -718,138 +1004,12 @@ class DanistayScraper2:
 
             logger.info(f"\n--- [{day_index}/{total_days}] Gün İşleniyor: {date_str} ---")
 
-            day_success = True
-            page = 1
-            day_total_saved = 0
-            day_processed_count = 0
-            day_records_count = 0
-            total_pages = None
-            consecutive_page_failures = 0
-
-            while True:
-                if total_pages is not None and page > total_pages:
-                    break
-
-                success, search_resp, page_err = self.fetch_search_page(current_dt, page, max_attempts=5)
-                if not success or not search_resp:
-                    day_success = False
-                    consecutive_page_failures += 1
-                    logger.error(
-                        f"[HATA] {date_str} - Sayfa {page} 5 denemede alınamadı! "
-                        f"Hata: {page_err.get('error_msg')} | HTTP: {page_err.get('status_code')} | "
-                        f"Yanıt: {page_err.get('response_text')}"
-                    )
-                    self.record_failed_search_page(date_str, page, page_err)
-
-                    if total_pages is not None and page < total_pages:
-                        logger.warning(f"{date_str} - Sayfa {page} atlanıyor, sıradaki sayfaya ({page + 1}/{total_pages}) geçiliyor...")
-                        page += 1
-                        time.sleep(1)
-                        continue
-                    elif total_pages is None and consecutive_page_failures < 3:
-                        logger.warning(f"{date_str} - Sayfa {page} alınamadı (toplam sayfa bilinmiyor), sayfa {page + 1} deneniyor...")
-                        page += 1
-                        time.sleep(1)
-                        continue
-                    else:
-                        logger.warning(f"{date_str} günü için kalan sayfalar alınamadı, sonraki güne geçiliyor.")
-                        break
-
-                consecutive_page_failures = 0
-                self.remove_failed_search_page(date_str, page)
-
-                veri = search_resp.get("data", {})
-                karar_listesi = veri.get("emsalKararList", [])
-                total_in_day = veri.get("total", 0)
-
-                if total_in_day > 0:
-                    day_records_count = total_in_day
-                    total_pages = (total_in_day + self.page_size - 1) // self.page_size
-
-                if total_in_day == 0 or not karar_listesi:
-                    if page == 1 and total_in_day == 0:
-                        logger.info(f"{date_str}: Bu tarihe ait karar bulunamadı (0 karar).")
-                    break
-
-                logger.info(
-                    f"{date_str} - Sayfa {page}/{total_pages or '?'}: "
-                    f"{len(karar_listesi)} karar bulundu (Günün Toplamı: {total_in_day})"
-                )
-
-                for karar in karar_listesi:
-                    doc_id = str(karar.get("documentId") or "")
-                    if not doc_id:
-                        continue
-
-                    if doc_id in self.downloaded_ids:
-                        day_processed_count += 1
-                        continue
-
-                    detay_ok, detay_resp, detay_err = self.fetch_decision_detail(doc_id)
-                    if not detay_ok or not detay_resp:
-                        logger.error(
-                            f"[HATA] Karar detayı alınamadı (ID: {doc_id}) | "
-                            f"Hata: {detay_err.get('error_msg')} | "
-                            f"HTTP: {detay_err.get('status_code')} | "
-                            f"Yanıt: {detay_err.get('response_text')}"
-                        )
-                        self.record_failed_decision(doc_id, date_str, detay_err, karar_obj=karar)
-                        day_success = False
-                        continue
-
-                    saved_path = self.save_decision_file(karar, detay_resp, date_str)
-                    if saved_path:
-                        total_downloaded += 1
-                        day_total_saved += 1
-                        day_processed_count += 1
-                        esas_no = karar.get("esasNo", "")
-                        karar_no = karar.get("kararNo", "")
-                        logger.info(
-                            f"  [{day_processed_count}/{total_in_day}] Karar kaydedildi: "
-                            f"ID {doc_id} | {esas_no} | {karar_no}"
-                        )
-
-                    if max_karar and total_downloaded >= max_karar:
-                        logger.info(f"Belirtilen indirme limitine ({max_karar}) ulaşıldı.")
-                        if day_success and day_processed_count >= total_in_day:
-                            self.mark_day_completed(date_str, total_in_day)
-                        return
-
-                    time.sleep(self.delay)
-
-                if day_processed_count >= total_in_day:
-                    break
-                if total_pages is not None and page >= total_pages:
-                    break
-                if len(karar_listesi) < self.page_size and (total_pages is None or page >= total_pages):
-                    break
-
-                page += 1
-                time.sleep(0.5)
-
-            if day_records_count > 0 and day_processed_count < day_records_count:
-                neden = (
-                    f"API toplam {day_records_count} karar bildirdi ancak "
-                    f"{day_processed_count} karar işlenebildi (Yeni indirilen: {day_total_saved})."
-                )
-                logger.warning(f"[UYARI] {date_str}: {neden} Gün tamamlandı olarak işaretlenmiyor.")
-                self.record_incomplete_day(date_str, neden, day_records_count, day_processed_count)
-                day_success = False
-            elif not day_success:
-                neden = "Gün içinde alınamayan arama sayfası veya indirilemeyen karar detayı mevcut."
-                self.record_incomplete_day(date_str, neden, day_records_count, day_processed_count)
-
-            if day_success:
-                self.mark_day_completed(date_str, day_records_count)
-                logger.info(
-                    f"{date_str} tamamlandı. (Yeni indirilen: {day_total_saved}, "
-                    f"Gün toplamı: {day_processed_count}/{day_records_count})"
-                )
-            else:
-                logger.warning(
-                    f"{date_str} bazı hatalı kararlar veya eksik sayfalar nedeniyle tam tamamlanamadı. "
-                    f"Hatalar '{self.hata_json_path}' dosyasına ve veritabanına kaydedildi."
-                )
+            saved_in_day, limit_reached = self.process_day(
+                current_dt, max_karar=max_karar, current_total=total_downloaded
+            )
+            total_downloaded += saved_in_day
+            if limit_reached:
+                return
 
             current_dt -= timedelta(days=1)
             time.sleep(0.2)

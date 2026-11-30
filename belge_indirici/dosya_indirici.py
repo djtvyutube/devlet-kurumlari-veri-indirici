@@ -18,12 +18,20 @@ import sys
 import time
 import traceback
 from typing import Optional, Dict, Any, List, Tuple
+from html.parser import HTMLParser
 import urllib.error
 import urllib.parse
 import urllib.request
-from selenium import webdriver
-from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.common.by import By
+try:
+    from selenium import webdriver
+    from selenium.webdriver.chrome.options import Options
+    from selenium.webdriver.common.by import By
+    SELENIUM_AVAILABLE = True
+except ImportError:
+    webdriver = None
+    Options = None
+    By = None
+    SELENIUM_AVAILABLE = False
 
 
 VARSAYILAN_HEADERS = {
@@ -32,6 +40,146 @@ VARSAYILAN_HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     )
 }
+
+
+class _HamHtmlVeriVeLinkAyristirici(HTMLParser):
+    """Sunucudan gelen ham HTML içindeki sayfa metadatasını (title, meta, time, h1-h3) ve içerik linklerini (nav/header/footer hariç) çıkarır."""
+    NAV_TAGS = {"nav", "header", "footer"}
+    NAV_KEYWORDS = (
+        "navbar", "header", "footer", "top-bar", "topbar",
+        "site-header", "site-footer", "main-menu", "menu", "navigation", "breadcrumb"
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.stack: List[Tuple[str, bool]] = []
+        self.in_a = False
+        self.current_href: Optional[str] = None
+        self.current_title: Optional[str] = None
+        self.current_type: Optional[str] = None
+        self.current_download: Optional[str] = None
+        self.current_text_parts: List[str] = []
+        self.links: List[Dict[str, Optional[str]]] = []
+
+        self.in_title = False
+        self.title_parts: List[str] = []
+        self.meta_tags: List[Dict[str, Optional[str]]] = []
+        self.in_time = False
+        self.current_time_dt: Optional[str] = None
+        self.current_time_parts: List[str] = []
+        self.time_elements: List[Dict[str, Optional[str]]] = []
+        self.active_heading: Optional[str] = None
+        self.heading_parts: List[str] = []
+        self.headings: Dict[str, List[str]] = {"h1": [], "h2": [], "h3": []}
+
+    def _is_nav_context(self) -> bool:
+        return any(is_nav for _, is_nav in self.stack)
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]):
+        tag_l = tag.lower()
+        attr_dict = {k.lower(): (v or "") for k, v in attrs if k}
+        cls_id = f"{attr_dict.get('class', '')} {attr_dict.get('id', '')} {attr_dict.get('role', '')}".lower()
+        is_nav = (tag_l in self.NAV_TAGS) or any(kw in cls_id for kw in self.NAV_KEYWORDS)
+        self.stack.append((tag_l, is_nav))
+
+        if tag_l == "title":
+            self.in_title = True
+        elif tag_l == "meta":
+            m_info = {}
+            for k in ("name", "property", "http-equiv", "content", "charset"):
+                if k in attr_dict and attr_dict[k]:
+                    m_info[k] = attr_dict[k]
+            if m_info:
+                self.meta_tags.append(m_info)
+        elif tag_l == "time":
+            self.in_time = True
+            self.current_time_dt = attr_dict.get("datetime") or None
+            self.current_time_parts = []
+        elif tag_l in ("h1", "h2", "h3"):
+            self.active_heading = tag_l
+            self.heading_parts = []
+
+        if tag_l == "a" and not self._is_nav_context():
+            self.in_a = True
+            self.current_href = attr_dict.get("href")
+            self.current_title = attr_dict.get("title") or None
+            self.current_type = attr_dict.get("type") or None
+            self.current_download = attr_dict["download"] if "download" in attr_dict else None
+            self.current_text_parts = []
+
+    def handle_endtag(self, tag: str):
+        tag_l = tag.lower()
+        if tag_l == "title":
+            self.in_title = False
+        elif tag_l == "time" and self.in_time:
+            self.time_elements.append({
+                "datetime": self.current_time_dt,
+                "text": "".join(self.current_time_parts).strip()
+            })
+            self.in_time = False
+        elif tag_l == self.active_heading and self.active_heading:
+            txt = "".join(self.heading_parts).strip()
+            if txt:
+                self.headings[self.active_heading].append(txt)
+            self.active_heading = None
+
+        if tag_l == "a" and self.in_a:
+            if self.current_href:
+                self.links.append({
+                    "href": self.current_href,
+                    "text": "".join(self.current_text_parts).strip(),
+                    "title": self.current_title,
+                    "type": self.current_type,
+                    "download": self.current_download,
+                })
+            self.in_a = False
+            self.current_href = None
+
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag_l:
+                self.stack.pop(i)
+                break
+
+    def handle_data(self, data: str):
+        if self.in_title:
+            self.title_parts.append(data)
+        if self.in_time:
+            self.current_time_parts.append(data)
+        if self.active_heading:
+            self.heading_parts.append(data)
+        if self.in_a:
+            self.current_text_parts.append(data)
+
+
+class _SozlukLinkAdaptoru:
+    """HTMLParser'dan çıkan sözlük linkini Selenium WebElement arayüzüyle uyumlu hale getirir."""
+    def __init__(self, data: Dict[str, Optional[str]]):
+        self._data = data
+        self.text = data.get("text") or ""
+
+    def get_attribute(self, name: str) -> Optional[str]:
+        return self._data.get(name)
+
+
+def ham_htmlden_veri_ve_linkleri_cikar(raw_html: str) -> Tuple[Dict[str, Any], List[_SozlukLinkAdaptoru]]:
+    parser = _HamHtmlVeriVeLinkAyristirici()
+    if raw_html:
+        try:
+            parser.feed(raw_html)
+        except Exception:
+            pass
+    meta = {
+        "document_title": "".join(parser.title_parts).strip(),
+        "html_meta_tags": parser.meta_tags,
+        "html_time_elements": parser.time_elements,
+        "html_headings": parser.headings,
+    }
+    return meta, [_SozlukLinkAdaptoru(item) for item in parser.links]
+
+
+def ham_htmlden_icerik_linklerini_cikar(raw_html: str) -> List[_SozlukLinkAdaptoru]:
+    _, links = ham_htmlden_veri_ve_linkleri_cikar(raw_html)
+    return links
 
 
 def slug_baslik_coz(url: str) -> str:
@@ -126,12 +274,23 @@ def sunucu_ham_html_indir(url: str, headers: Optional[Dict[str, str]] = None) ->
 
 
 def ham_sayfa_verisini_cikar(driver, sayfa_url: Optional[str] = None, headers: Optional[Dict[str, str]] = None) -> Tuple[Dict[str, Any], str]:
-    hedef_url = sayfa_url or getattr(driver, "current_url", None)
+    hedef_url = sayfa_url or getattr(driver, "current_url", None) if driver is not None else sayfa_url
     raw_html = sunucu_ham_html_indir(hedef_url, headers=headers)
-    if not raw_html:
-        raw_html = driver.page_source or ""
+    if not raw_html and driver is not None:
+        try:
+            raw_html = driver.page_source or ""
+        except Exception:
+            raw_html = ""
+    raw_html = raw_html or ""
 
-    sayfa_title = driver.title
+    parsed_meta, _ = ham_htmlden_veri_ve_linkleri_cikar(raw_html)
+    if driver is None:
+        return parsed_meta, raw_html
+
+    try:
+        sayfa_title = driver.title or parsed_meta["document_title"]
+    except Exception:
+        sayfa_title = parsed_meta["document_title"]
 
     meta_etiketleri: List[Dict[str, Optional[str]]] = []
     try:
@@ -146,6 +305,8 @@ def ham_sayfa_verisini_cikar(driver, sayfa_url: Optional[str] = None, headers: O
                 meta_etiketleri.append(attrs)
     except Exception:
         pass
+    if not meta_etiketleri:
+        meta_etiketleri = parsed_meta["html_meta_tags"]
 
     time_etiketleri: List[Dict[str, Optional[str]]] = []
     try:
@@ -157,6 +318,8 @@ def ham_sayfa_verisini_cikar(driver, sayfa_url: Optional[str] = None, headers: O
             })
     except Exception:
         pass
+    if not time_etiketleri:
+        time_etiketleri = parsed_meta["html_time_elements"]
 
     baslik_etiketleri: Dict[str, List[str]] = {"h1": [], "h2": [], "h3": []}
     for tag in ("h1", "h2", "h3"):
@@ -168,6 +331,8 @@ def ham_sayfa_verisini_cikar(driver, sayfa_url: Optional[str] = None, headers: O
                     baslik_etiketleri[tag].append(txt)
         except Exception:
             pass
+        if not baslik_etiketleri[tag]:
+            baslik_etiketleri[tag] = parsed_meta["html_headings"].get(tag, [])
 
     return {
         "document_title": sayfa_title,
@@ -178,6 +343,8 @@ def ham_sayfa_verisini_cikar(driver, sayfa_url: Optional[str] = None, headers: O
 
 
 def navigasyon_elemani_mi(driver, link_elem) -> bool:
+    if driver is None:
+        return False
     try:
         return bool(driver.execute_script(
             "var el = arguments[0];"
@@ -189,10 +356,42 @@ def navigasyon_elemani_mi(driver, link_elem) -> bool:
         return False
 
 
-def sayfa_icerik_linklerini_getir(driver) -> List[Any]:
-    tum_linkler = driver.find_elements(By.TAG_NAME, "a")
-    icerik_linkleri = [lnk for lnk in tum_linkler if not navigasyon_elemani_mi(driver, lnk)]
-    return icerik_linkleri
+def sayfa_icerik_linklerini_getir(driver, raw_html: Optional[str] = None) -> List[Any]:
+    if driver is not None:
+        try:
+            tum_linkler = driver.find_elements(By.TAG_NAME, "a")
+            icerik_linkleri = [lnk for lnk in tum_linkler if not navigasyon_elemani_mi(driver, lnk)]
+            if icerik_linkleri:
+                return icerik_linkleri
+        except Exception:
+            pass
+    if raw_html:
+        return ham_htmlden_icerik_linklerini_cikar(raw_html)
+    return []
+
+
+def sayfa_yukle_ve_ayristir(driver, url: str, headers: Dict[str, str], bekleme_sn: float = 3.0) -> Tuple[Dict[str, Any], str, List[Any]]:
+    """Sayfayı önce Selenium ile, bağlantı kesilirse doğrudan sunucu HTTP yanıtıyla yükleyip ham veri ve içerik linklerini döndürür."""
+    driver_ok = False
+    if driver is not None:
+        try:
+            driver.get(url)
+            if bekleme_sn > 0:
+                time.sleep(bekleme_sn)
+            driver_ok = True
+        except Exception:
+            driver_ok = False
+
+    if driver_ok:
+        sayfa_meta, raw_html = ham_sayfa_verisini_cikar(driver, sayfa_url=url, headers=headers)
+        links = sayfa_icerik_linklerini_getir(driver, raw_html=raw_html)
+        return sayfa_meta, raw_html, links
+
+    raw_html = sunucu_ham_html_indir(url, headers=headers)
+    if not raw_html:
+        raise RuntimeError(f"Sayfa ne tarayıcı ne de doğrudan HTTP isteğiyle alınabildi: {url}")
+    sayfa_meta, links = ham_htmlden_veri_ve_linkleri_cikar(raw_html)
+    return sayfa_meta, raw_html, links
 
 
 def pdf_baglantisi_mi(d_link, resolved_url: str, detay_kalibi: str = "/reports/") -> bool:
@@ -609,13 +808,20 @@ def raporlari_tara_ve_indir(
     tum_metadatalar: List[Dict[str, Any]] = []
     headers = dict(VARSAYILAN_HEADERS)
 
-    chrome_options = Options()
-    chrome_options.add_argument("--headless=new")
-    chrome_options.add_argument("--disable-gpu")
-    chrome_options.add_argument("--no-sandbox")
-    chrome_options.add_argument(f"User-Agent={headers['User-Agent']}")
+    driver = None
+    if SELENIUM_AVAILABLE and Options is not None and webdriver is not None:
+        try:
+            chrome_options = Options()
+            chrome_options.add_argument("--headless=new")
+            chrome_options.add_argument("--disable-gpu")
+            chrome_options.add_argument("--no-sandbox")
+            chrome_options.add_argument(f"User-Agent={headers['User-Agent']}")
+            driver = webdriver.Chrome(options=chrome_options)
+        except Exception as de:
+            print(f"[!] Headless Chrome başlatılamadı ({de}), doğrudan HTTP/HTML ayrıştırıcı ile devam edilecek.")
+    else:
+        print("[!] Selenium kurulu değil, doğrudan HTTP/HTML ayrıştırıcı ile devam edilecek.")
 
-    driver = webdriver.Chrome(options=chrome_options)
     taranacak_kategoriler: Dict[str, Dict[str, Any]] = {}
 
     try:
@@ -625,8 +831,7 @@ def raporlari_tara_ve_indir(
 
             print(f"\n[*] Ana sayfa/kategori inceleniyor: {ana_url}")
             try:
-                driver.get(ana_url)
-                time.sleep(4)
+                ana_meta, ana_raw_html, links = sayfa_yukle_ve_ayristir(driver, ana_url, headers=headers, bekleme_sn=4.0)
             except Exception as e:
                 err_msg = f"{type(e).__name__}: {e}"
                 print(f"  [-] Ana kategori açılamadı ({ana_url}): {err_msg}")
@@ -639,14 +844,13 @@ def raporlari_tara_ve_indir(
                 )
                 continue
 
-            ana_baslik = driver.title or slug_baslik_coz(ana_url)
+            ana_baslik = ana_meta.get("document_title") or slug_baslik_coz(ana_url)
             taranacak_kategoriler[ana_url] = {
                 "ana_kaynak_url": ana_url,
                 "kategori_url": ana_url,
                 "kategori_adi": slug_baslik_coz(ana_url) or ana_baslik,
             }
 
-            links = sayfa_icerik_linklerini_getir(driver)
             for link in links:
                 try:
                     href = link.get_attribute("href")
@@ -696,11 +900,9 @@ def raporlari_tara_ve_indir(
                 ))
 
                 try:
-                    driver.get(current_url)
-                    time.sleep(3)
-
-                    sayfa_meta, sayfa_raw_html = ham_sayfa_verisini_cikar(driver, sayfa_url=current_url, headers=headers)
-                    links = sayfa_icerik_linklerini_getir(driver)
+                    sayfa_meta, sayfa_raw_html, links = sayfa_yukle_ve_ayristir(
+                        driver, current_url, headers=headers, bekleme_sn=3.0
+                    )
                     bulunan_yeni = 0
                     kategori_ici_yeni = 0
 
@@ -819,11 +1021,9 @@ def raporlari_tara_ve_indir(
         for i, (rapor_url, kaynak_meta) in enumerate(rapor_kayitlari.items()):
             print(f"  [{i+1}/{len(rapor_kayitlari)}] Detay sayfası inceleniyor: {rapor_url}")
             try:
-                driver.get(rapor_url)
-                time.sleep(2)
-
-                sayfa_meta, raw_html = ham_sayfa_verisini_cikar(driver, sayfa_url=rapor_url, headers=headers)
-                detay_links = sayfa_icerik_linklerini_getir(driver)
+                sayfa_meta, raw_html, detay_links = sayfa_yukle_ve_ayristir(
+                    driver, rapor_url, headers=headers, bekleme_sn=2.0
+                )
                 bulunan_pdf_sayisi = 0
 
                 for d_link in detay_links:

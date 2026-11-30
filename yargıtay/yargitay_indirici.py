@@ -140,6 +140,7 @@ class YargitayScraper2:
                 CREATE TABLE IF NOT EXISTS hatali_sayfalar (
                     tarih TEXT,
                     sayfa INTEGER,
+                    sayfa_boyutu INTEGER,
                     hata_nedeni TEXT,
                     http_kodu INTEGER,
                     yanit_govdesi TEXT,
@@ -152,7 +153,8 @@ class YargitayScraper2:
                 "ALTER TABLE hatali_kararlar ADD COLUMN arama_kunyesi TEXT",
                 "ALTER TABLE hatali_kararlar ADD COLUMN http_kodu INTEGER",
                 "ALTER TABLE hatali_kararlar ADD COLUMN yanit_govdesi TEXT",
-                "ALTER TABLE hatali_kararlar ADD COLUMN kalici_hata INTEGER DEFAULT 0"
+                "ALTER TABLE hatali_kararlar ADD COLUMN kalici_hata INTEGER DEFAULT 0",
+                "ALTER TABLE hatali_sayfalar ADD COLUMN sayfa_boyutu INTEGER"
             ]:
                 try:
                     c.execute(col_def)
@@ -324,7 +326,14 @@ class YargitayScraper2:
                 del hata_data["eksik_gunler"][date_str]
                 self._save_hata_json(hata_data)
 
-    def record_incomplete_day(self, date_str: str, reason: str, expected_total: int = 0, processed_count: int = 0):
+    def record_incomplete_day(
+        self,
+        date_str: str,
+        reason: str,
+        expected_total: int = 0,
+        processed_count: int = 0,
+        untracked_failure: bool = False
+    ):
         hata_data = self._load_hata_json()
         existing = hata_data["eksik_gunler"].get(date_str, {})
         hata_data["eksik_gunler"][date_str] = {
@@ -332,6 +341,8 @@ class YargitayScraper2:
             "neden": reason,
             "beklenen_toplam": expected_total,
             "islenen_karar": processed_count,
+            "sayfa_boyutu": self.page_size,
+            "kayitsiz_eksik_var": bool(untracked_failure or existing.get("kayitsiz_eksik_var")),
             "deneme_sayisi": existing.get("deneme_sayisi", 0) + 1,
             "son_deneme": datetime.now().isoformat()
         }
@@ -399,26 +410,34 @@ class YargitayScraper2:
                 del hata_data["hatali_kararlar"][str(dec_id)]
                 self._save_hata_json(hata_data)
 
-    def record_failed_search_page(self, date_str: str, page: int, error_info: Dict[str, Any]):
+    def record_failed_search_page(
+        self,
+        date_str: str,
+        page: int,
+        error_info: Dict[str, Any],
+        page_size: Optional[int] = None
+    ):
         now_iso = datetime.now().isoformat()
         reason = error_info.get("error_msg") or "Arama sayfası alınamadı"
         status_code = error_info.get("status_code")
         response_text = error_info.get("response_text")
+        eff_page_size = int(page_size if page_size is not None else self.page_size)
 
         with sqlite3.connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute("""
                 INSERT INTO hatali_sayfalar (
-                    tarih, sayfa, hata_nedeni, http_kodu, yanit_govdesi, deneme_sayisi, son_deneme
+                    tarih, sayfa, sayfa_boyutu, hata_nedeni, http_kodu, yanit_govdesi, deneme_sayisi, son_deneme
                 )
-                VALUES (?, ?, ?, ?, ?, 1, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
                 ON CONFLICT(tarih, sayfa) DO UPDATE SET
                     deneme_sayisi = deneme_sayisi + 1,
+                    sayfa_boyutu = COALESCE(excluded.sayfa_boyutu, hatali_sayfalar.sayfa_boyutu),
                     hata_nedeni = excluded.hata_nedeni,
                     http_kodu = excluded.http_kodu,
                     yanit_govdesi = excluded.yanit_govdesi,
                     son_deneme = excluded.son_deneme
-            """, (date_str, page, reason, status_code, response_text, now_iso))
+            """, (date_str, page, eff_page_size, reason, status_code, response_text, now_iso))
             conn.commit()
 
         hata_data = self._load_hata_json()
@@ -428,6 +447,7 @@ class YargitayScraper2:
         hata_data["hatali_sayfalar"][key] = {
             "tarih": date_str,
             "sayfa": page,
+            "sayfa_boyutu": eff_page_size,
             "hata_nedeni": reason,
             "http_kodu": status_code,
             "exception": error_info.get("exception"),
@@ -454,11 +474,13 @@ class YargitayScraper2:
         self,
         date_str: str,
         page: int,
-        max_attempts: int = 10
+        max_attempts: int = 10,
+        page_size: Optional[int] = None
     ) -> Tuple[bool, Optional[Dict[str, Any]], Dict[str, Any]]:
+        eff_page_size = int(page_size if page_size is not None else self.page_size)
         params = {
             "page": page,
-            "size": self.page_size,
+            "size": eff_page_size,
             "sortOrder": "tarih_desc",
             "kararTarihiMin": date_str,
             "kararTarihiMax": date_str
@@ -479,7 +501,7 @@ class YargitayScraper2:
 
                 if resp.status_code == 200:
                     try:
-                        return True, resp.json(), {}
+                        data = resp.json()
                     except json.JSONDecodeError as je:
                         msg = f"JSONDecodeError: {je} | Yanıt: {resp.text}"
                         last_error["error_msg"] = msg
@@ -487,6 +509,22 @@ class YargitayScraper2:
                         logger.warning(f"Arama ({date_str}, sayfa {page}) yanıtı JSON değil: {msg}. (Deneme {attempt}/{max_attempts})")
                         self._renew_session()
                         time.sleep(15)
+                        continue
+
+                    if (
+                        isinstance(data, dict)
+                        and "totalElements" in data
+                        and isinstance(data.get("totalElements"), int)
+                        and "content" in data
+                        and isinstance(data.get("content"), list)
+                    ):
+                        return True, data, {}
+                    else:
+                        msg = f"Beklenmeyen arama JSON şeması (totalElements veya content eksik/geçersiz) | Yanıt: {resp.text}"
+                        last_error["error_msg"] = msg
+                        logger.warning(f"Arama ({date_str}, sayfa {page}): {msg}. (Deneme {attempt}/{max_attempts})")
+                        self._renew_session()
+                        time.sleep(5 * attempt)
                         continue
 
                 if self._check_security_block(resp.status_code, resp.text):
@@ -584,13 +622,29 @@ class YargitayScraper2:
         self,
         raw_data: Dict[str, Any],
         date_str: str,
-        fallback_id: str = ""
+        fallback_id: str = "",
+        karar_obj: Optional[Dict[str, Any]] = None
     ) -> Optional[Tuple[str, str, str, str, str]]:
-        decision_id = str(raw_data.get("id") or fallback_id)
-        if not decision_id:
+        if not isinstance(raw_data, dict):
             return None
 
-        karar_tarihi = raw_data.get("kararTarihi") or date_str or ""
+        decision_id = str(raw_data.get("id") or (karar_obj.get("id") if isinstance(karar_obj, dict) else "") or fallback_id)
+        if not decision_id or decision_id == "None":
+            return None
+
+        record_to_save = dict(raw_data)
+        if isinstance(karar_obj, dict) and karar_obj:
+            for k, v in karar_obj.items():
+                if k not in record_to_save or record_to_save.get(k) is None:
+                    record_to_save[k] = v
+            record_to_save["arama_kunyesi"] = karar_obj
+
+        karar_tarihi = (
+            record_to_save.get("kararTarihi")
+            or (karar_obj.get("kararTarihi") if isinstance(karar_obj, dict) else None)
+            or date_str
+            or ""
+        )
         year_str, month_str, day_str = "", "", ""
         resolved_date_str = ""
 
@@ -623,7 +677,7 @@ class YargitayScraper2:
         tmp_file_path = f"{file_path}.tmp"
 
         with open(tmp_file_path, "w", encoding="utf-8") as f:
-            json.dump(raw_data, f, ensure_ascii=False, indent=2)
+            json.dump(record_to_save, f, ensure_ascii=False, indent=2)
         os.replace(tmp_file_path, file_path)
 
         rel_path = os.path.relpath(file_path, self.base_dir)
@@ -656,7 +710,19 @@ class YargitayScraper2:
 
         self.remove_failed_search_page(date_str, 0)
 
-        total_elements = first_page.get("totalElements", 0)
+        if "totalElements" not in first_page or not isinstance(first_page.get("totalElements"), int):
+            err_info = {
+                "status_code": 200,
+                "error_msg": "Arama yanıtında geçerli 'totalElements' alanı bulunamadı",
+                "exception": None,
+                "response_text": json.dumps(first_page, ensure_ascii=False)
+            }
+            logger.error(f"[HATA] {date_str}: {err_info['error_msg']}")
+            self.record_failed_search_page(date_str, 0, err_info, page_size=self.page_size)
+            self.record_incomplete_day(date_str, err_info["error_msg"], 0, 0)
+            return 0, False
+
+        total_elements = first_page["totalElements"]
         total_pages = first_page.get("totalPages", 0)
 
         if total_elements == 0:
@@ -664,25 +730,29 @@ class YargitayScraper2:
             self.mark_day_completed(date_str, 0)
             return 0, False
 
+        if not isinstance(total_pages, int) or total_pages <= 0:
+            total_pages = (total_elements + self.page_size - 1) // self.page_size
+
         logger.info(f"{date_str}: Toplam {total_elements} karar ({total_pages} sayfa) bulundu. İndiriliyor...")
 
         saved_count = 0
         current_page = 0
         overall_idx = 0
         has_any_failure = False
+        untracked_failure = False
 
         while current_page < total_pages:
             if current_page == 0:
                 page_data = first_page
             else:
-                ok_page, page_data, page_err = self.fetch_search_page(date_str, current_page)
+                ok_page, page_data, page_err = self.fetch_search_page(date_str, current_page, page_size=self.page_size)
                 if not ok_page or not page_data or "content" not in page_data:
                     logger.error(
                         f"[HATA] {date_str} - Sayfa {current_page} alınamadı, hata tablosuna kaydedilip sonraki sayfaya geçiliyor! "
                         f"Hata: {page_err.get('error_msg')} | HTTP: {page_err.get('status_code')} | "
                         f"Yanıt: {page_err.get('response_text')}"
                     )
-                    self.record_failed_search_page(date_str, current_page, page_err)
+                    self.record_failed_search_page(date_str, current_page, page_err, page_size=self.page_size)
                     has_any_failure = True
                     current_page += 1
                     continue
@@ -691,13 +761,26 @@ class YargitayScraper2:
 
             items = page_data.get("content", [])
 
-            for item in items:
-                overall_idx += 1
-                dec_id = str(item.get("id") or "")
+            for item_idx, item in enumerate(items):
+                raw_id = item.get("id") if isinstance(item, dict) else None
+                dec_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() not in ("", "None") else ""
                 if not dec_id:
+                    synthetic_id = f"IDSIZ_{date_str}_p{current_page}_i{item_idx}"
+                    missing_err = {
+                        "status_code": 200,
+                        "error_msg": f"Arama sonucunda karar 'id' alanı boş veya eksik (Sayfa {current_page}, Sıra {item_idx})",
+                        "exception": None,
+                        "response_text": json.dumps(item, ensure_ascii=False) if isinstance(item, dict) else str(item),
+                        "kalici_hata": False
+                    }
+                    logger.error(f"[HATA] {date_str}: {missing_err['error_msg']}")
+                    self.record_failed_decision(synthetic_id, date_str, missing_err, karar_obj=item if isinstance(item, dict) else None)
+                    has_any_failure = True
+                    untracked_failure = True
                     continue
 
                 if dec_id in self.downloaded_ids:
+                    overall_idx += 1
                     continue
 
                 detay_ok, detail, detay_err = self.fetch_decision_detail(dec_id)
@@ -711,13 +794,14 @@ class YargitayScraper2:
                     has_any_failure = True
                     continue
 
-                save_res = self.save_decision(detail, date_str, fallback_id=dec_id)
+                save_res = self.save_decision(detail, date_str, fallback_id=dec_id, karar_obj=item)
                 if save_res:
                     saved_path, karar_tarihi, y, m, d = save_res
                     self.downloaded_ids.add(dec_id)
                     self._record_decision_to_db(dec_id, karar_tarihi, y, m, d, saved_path)
                     self.remove_failed_decision(dec_id)
                     saved_count += 1
+                    overall_idx += 1
                     logger.info(f"  [{overall_idx}/{total_elements}] Karar kaydedildi: {dec_id}")
                 else:
                     save_err = {
@@ -742,6 +826,8 @@ class YargitayScraper2:
             current_page += 1
 
         if overall_idx < total_elements:
+            if not has_any_failure:
+                untracked_failure = True
             has_any_failure = True
 
         if not has_any_failure:
@@ -752,7 +838,8 @@ class YargitayScraper2:
                 date_str,
                 "Bazı arama sayfaları veya karar detayları indirilemedi.",
                 expected_total=total_elements,
-                processed_count=overall_idx
+                processed_count=overall_idx,
+                untracked_failure=untracked_failure
             )
             logger.warning(
                 f"{date_str} bazı hatalarla bitti. Hatalar '{self.hata_json_path}' dosyasına ve veritabanına kaydedildi."

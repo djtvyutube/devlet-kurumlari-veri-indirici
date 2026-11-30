@@ -129,6 +129,7 @@ class AnayasaMahkemesiScraper:
                 CREATE TABLE IF NOT EXISTS hatali_sayfalar (
                     tarih TEXT,
                     sayfa INTEGER,
+                    sayfa_boyutu INTEGER,
                     hata_nedeni TEXT,
                     http_kodu INTEGER,
                     yanit_govdesi TEXT,
@@ -143,7 +144,8 @@ class AnayasaMahkemesiScraper:
                 "ALTER TABLE hatali_kararlar ADD COLUMN arama_kunyesi TEXT",
                 "ALTER TABLE hatali_kararlar ADD COLUMN http_kodu INTEGER",
                 "ALTER TABLE hatali_kararlar ADD COLUMN yanit_govdesi TEXT",
-                "ALTER TABLE hatali_kararlar ADD COLUMN kalici_hata INTEGER DEFAULT 0"
+                "ALTER TABLE hatali_kararlar ADD COLUMN kalici_hata INTEGER DEFAULT 0",
+                "ALTER TABLE hatali_sayfalar ADD COLUMN sayfa_boyutu INTEGER"
             ]:
                 try:
                     c.execute(col_def)
@@ -380,7 +382,14 @@ class AnayasaMahkemesiScraper:
                 del hata_data["eksik_gunler"][date_str]
                 self._save_hata_json(hata_data)
 
-    def record_incomplete_day(self, date_str: str, reason: str, expected_total: int = 0, processed_count: int = 0):
+    def record_incomplete_day(
+        self,
+        date_str: str,
+        reason: str,
+        expected_total: int = 0,
+        processed_count: int = 0,
+        untracked_failure: bool = False
+    ):
         hata_data = self._load_hata_json()
         existing = hata_data["eksik_gunler"].get(date_str, {})
         hata_data["eksik_gunler"][date_str] = {
@@ -388,6 +397,8 @@ class AnayasaMahkemesiScraper:
             "neden": reason,
             "beklenen_toplam": expected_total,
             "islenen_karar": processed_count,
+            "sayfa_boyutu": self.page_size,
+            "kayitsiz_eksik_var": bool(untracked_failure or existing.get("kayitsiz_eksik_var")),
             "deneme_sayisi": existing.get("deneme_sayisi", 0) + 1,
             "son_deneme": datetime.now().isoformat()
         }
@@ -476,26 +487,34 @@ class AnayasaMahkemesiScraper:
                 del hata_data["hatali_kararlar"][str(dec_id)]
                 self._save_hata_json(hata_data)
 
-    def record_failed_search_page(self, date_str: str, page: int, error_info: Dict[str, Any]):
+    def record_failed_search_page(
+        self,
+        date_str: str,
+        page: int,
+        error_info: Dict[str, Any],
+        page_size: Optional[int] = None
+    ):
         now_iso = datetime.now().isoformat()
         reason = error_info.get("error_msg") or "Arama sayfası alınamadı"
         status_code = error_info.get("status_code")
         response_text = error_info.get("response_text")
+        eff_page_size = int(page_size if page_size is not None else self.page_size)
 
         with sqlite3.connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute("""
                 INSERT INTO hatali_sayfalar (
-                    tarih, sayfa, hata_nedeni, http_kodu, yanit_govdesi, deneme_sayisi, son_deneme
+                    tarih, sayfa, sayfa_boyutu, hata_nedeni, http_kodu, yanit_govdesi, deneme_sayisi, son_deneme
                 )
-                VALUES (?, ?, ?, ?, ?, 1, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
                 ON CONFLICT(tarih, sayfa) DO UPDATE SET
                     deneme_sayisi = deneme_sayisi + 1,
+                    sayfa_boyutu = COALESCE(excluded.sayfa_boyutu, hatali_sayfalar.sayfa_boyutu),
                     hata_nedeni = excluded.hata_nedeni,
                     http_kodu = excluded.http_kodu,
                     yanit_govdesi = excluded.yanit_govdesi,
                     son_deneme = excluded.son_deneme
-            """, (date_str, page, reason, status_code, response_text, now_iso))
+            """, (date_str, page, eff_page_size, reason, status_code, response_text, now_iso))
             conn.commit()
 
         hata_data = self._load_hata_json()
@@ -505,6 +524,7 @@ class AnayasaMahkemesiScraper:
         hata_data["hatali_sayfalar"][key] = {
             "tarih": date_str,
             "sayfa": page,
+            "sayfa_boyutu": eff_page_size,
             "hata_nedeni": reason,
             "http_kodu": status_code,
             "exception": error_info.get("exception"),
@@ -592,10 +612,16 @@ class AnayasaMahkemesiScraper:
                 if response.status_code == 200:
                     try:
                         data = response.json()
-                        if isinstance(data, dict):
+                        if (
+                            isinstance(data, dict)
+                            and "total" in data
+                            and isinstance(data.get("total"), int)
+                            and "data" in data
+                            and isinstance(data.get("data"), list)
+                        ):
                             return True, data, {}
                         else:
-                            msg = f"HTTP 200 ancak JSON dict değil | Yanıt: {response.text}"
+                            msg = f"HTTP 200 ancak beklenen AYM JSON şeması değil ('total' veya 'data' eksik/geçersiz) | Yanıt: {response.text}"
                             last_error["error_msg"] = msg
                             logger.warning(f"[UYARI] {msg} (Deneme {deneme}/{max_deneme})")
                     except ValueError as je:
@@ -630,10 +656,10 @@ class AnayasaMahkemesiScraper:
 
         return False, None, last_error
 
-    def gunun_kararlarini_getir(self, tarih_iso: str) -> Tuple[List[Dict[str, Any]], bool, int]:
+    def gunun_kararlarini_getir(self, tarih_iso: str, page_size: Optional[int] = None) -> Tuple[List[Dict[str, Any]], bool, int]:
         tum_kararlar: List[Dict[str, Any]] = []
         page = 1
-        page_size = self.page_size
+        eff_page_size = int(page_size if page_size is not None else self.page_size)
         has_page_failure = False
         expected_total = 0
         total_pages: Optional[int] = None
@@ -647,7 +673,7 @@ class AnayasaMahkemesiScraper:
                 "kararTarihiStart": tarih_iso,
                 "kararTarihiEnd": tarih_iso,
                 "page": page,
-                "size": page_size
+                "size": eff_page_size
             }
             ok, sonuc, page_err = self.api_istek_gonder(payload, max_deneme=5)
             if not ok or not sonuc:
@@ -658,7 +684,7 @@ class AnayasaMahkemesiScraper:
                     f"Hata: {page_err.get('error_msg')} | HTTP: {page_err.get('status_code')} | "
                     f"Yanıt: {page_err.get('response_text')}"
                 )
-                self.record_failed_search_page(tarih_iso, page, page_err)
+                self.record_failed_search_page(tarih_iso, page, page_err, page_size=eff_page_size)
 
                 if total_pages is not None and page < total_pages:
                     logger.warning(f"{tarih_iso} - Sayfa {page} atlanıyor, sayfa {page + 1}/{total_pages} deneniyor...")
@@ -676,12 +702,23 @@ class AnayasaMahkemesiScraper:
             consecutive_failures = 0
             self.remove_failed_search_page(tarih_iso, page)
 
-            total = sonuc.get("total", 0)
-            data = sonuc.get("data", [])
+            if "total" not in sonuc or not isinstance(sonuc.get("total"), int) or "data" not in sonuc or not isinstance(sonuc.get("data"), list):
+                has_page_failure = True
+                schema_err = {
+                    "status_code": 200,
+                    "error_msg": "Arama yanıtında geçerli 'total' veya 'data' alanı bulunamadı",
+                    "exception": None,
+                    "response_text": json.dumps(sonuc, ensure_ascii=False)
+                }
+                self.record_failed_search_page(tarih_iso, page, schema_err, page_size=eff_page_size)
+                break
+
+            total = sonuc["total"]
+            data = sonuc["data"]
 
             if total > 0:
                 expected_total = total
-                total_pages = (total + page_size - 1) // page_size
+                total_pages = (total + eff_page_size - 1) // eff_page_size
 
             if not data:
                 break
@@ -692,7 +729,7 @@ class AnayasaMahkemesiScraper:
                 break
             if total_pages is not None and page >= total_pages:
                 break
-            if len(data) < page_size and (total_pages is None or page >= total_pages):
+            if len(data) < eff_page_size and (total_pages is None or page >= total_pages):
                 break
 
             page += 1
@@ -733,18 +770,28 @@ class AnayasaMahkemesiScraper:
 
         return False, None, err_info
 
-    def tarih_ayristir(self, item: Optional[Dict[str, Any]], fallback_date_str: str = "") -> Tuple[str, str, str, str]:
-        olasi_alanlar = ["kararTarihi", "kararTarih", "basvuruTarihi", "resmiGazeteTarihi", "tarih"]
-        tarih_degeri = None
+    def tarih_ayristir(
+        self,
+        item: Optional[Dict[str, Any]],
+        fallback_date_str: str = "",
+        karar_obj: Optional[Dict[str, Any]] = None
+    ) -> Tuple[str, str, str, str]:
+        adaylar: List[str] = []
 
         if isinstance(item, dict):
-            for alan in olasi_alanlar:
-                deger = item.get(alan)
-                if deger and isinstance(deger, str):
-                    tarih_degeri = deger.strip()
-                    break
+            dt_val = item.get("kararTarihi")
+            if dt_val and isinstance(dt_val, str) and dt_val.strip():
+                adaylar.append(dt_val.strip())
 
-        for aday in (tarih_degeri, fallback_date_str):
+        if isinstance(karar_obj, dict):
+            dt_val2 = karar_obj.get("kararTarihi")
+            if dt_val2 and isinstance(dt_val2, str) and dt_val2.strip():
+                adaylar.append(dt_val2.strip())
+
+        if fallback_date_str:
+            adaylar.append(fallback_date_str.strip())
+
+        for aday in adaylar:
             if not aday:
                 continue
             iso_eslesme = re.match(r"^(\d{4})-(\d{2})-(\d{2})", aday)
@@ -770,7 +817,7 @@ class AnayasaMahkemesiScraper:
         ilk_kayit = detay_data[0] if isinstance(detay_data, list) and len(detay_data) > 0 else (karar_obj or {})
         gercek_id = str((ilk_kayit.get("id") if isinstance(ilk_kayit, dict) else None) or raw_id)
 
-        yil, ay, gun, resolved_date = self.tarih_ayristir(ilk_kayit, fallback_date_str)
+        yil, ay, gun, resolved_date = self.tarih_ayristir(ilk_kayit, fallback_date_str, karar_obj=karar_obj)
         dosya_adi = self.dosya_adi_olustur(gercek_id)
 
         if yil != "tarihsiz" and ay and gun:
@@ -782,8 +829,12 @@ class AnayasaMahkemesiScraper:
         hedef_dosya_yolu = os.path.join(hedef_klasor, dosya_adi)
         gecici_dosya_yolu = f"{hedef_dosya_yolu}.tmp"
 
+        kaydedilecek_veri = dict(detay_yanit) if isinstance(detay_yanit, dict) else {"data": detay_yanit}
+        if isinstance(karar_obj, dict) and karar_obj:
+            kaydedilecek_veri["arama_kunyesi"] = karar_obj
+
         with open(gecici_dosya_yolu, "w", encoding="utf-8") as f:
-            json.dump(detay_yanit, f, ensure_ascii=False, indent=4)
+            json.dump(kaydedilecek_veri, f, ensure_ascii=False, indent=4)
         os.replace(gecici_dosya_yolu, hedef_dosya_yolu)
 
         rel_path = os.path.relpath(hedef_dosya_yolu, self.root_output_dir).replace("\\", "/")
@@ -794,6 +845,123 @@ class AnayasaMahkemesiScraper:
         self.remove_failed_decision(gercek_id)
 
         return rel_path, dosya_adi
+
+    def process_day(
+        self,
+        tarih_iso: str,
+        max_karar: Optional[int] = None,
+        current_total: int = 0,
+        progress_label: str = ""
+    ) -> Tuple[int, bool]:
+        karar_listesi, sayfa_hatasi_oldu, expected_total = self.gunun_kararlarini_getir(tarih_iso)
+        karar_sayisi = len(karar_listesi)
+        day_success = not sayfa_hatasi_oldu
+        untracked_failure = False
+        gunluk_indirilen = 0
+        gunluk_islenen = 0
+
+        if karar_sayisi == 0 and not sayfa_hatasi_oldu and expected_total == 0:
+            self.mark_day_completed(tarih_iso, 0)
+            return 0, False
+
+        if karar_sayisi > 0:
+            prefix = f"{progress_label} " if progress_label else ""
+            logger.info(f"{prefix}Tarih: {tarih_iso} | Bulunan Karar: {karar_sayisi} (API Toplamı: {expected_total})")
+
+            for item_idx, karar in enumerate(karar_listesi):
+                raw_id = karar.get("id") if isinstance(karar, dict) else None
+                k_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() not in ("", "None") else ""
+                if not k_id:
+                    synthetic_id = f"IDSIZ_{tarih_iso}_i{item_idx}"
+                    missing_err = {
+                        "status_code": 200,
+                        "error_msg": f"Arama sonucunda karar 'id' alanı boş veya eksik (Sıra {item_idx})",
+                        "exception": None,
+                        "response_text": json.dumps(karar, ensure_ascii=False) if isinstance(karar, dict) else str(karar),
+                        "kalici_hata": False
+                    }
+                    logger.error(f"[HATA] {tarih_iso}: {missing_err['error_msg']}")
+                    self.record_failed_decision(
+                        synthetic_id,
+                        tarih_iso,
+                        missing_err,
+                        karar_obj=karar if isinstance(karar, dict) else None
+                    )
+                    day_success = False
+                    untracked_failure = True
+                    continue
+
+                k_tip = karar.get("kararTipi") if isinstance(karar, dict) else None
+                dosya_adi = self.dosya_adi_olustur(k_id)
+                clean_id = self.temizle_id_degeri(k_id)
+
+                if k_id in self.downloaded_ids or clean_id in self.downloaded_ids or dosya_adi in self.mevcut_dosyalar:
+                    gunluk_islenen += 1
+                    self.remove_failed_decision(k_id)
+                    continue
+
+                detay_ok, detay_yanit, detay_err = self.karar_detay_getir(k_id, k_tip)
+                if not detay_ok or not detay_yanit:
+                    logger.error(
+                        f"[HATA] Karar detayı alınamadı (ID: {k_id}, Tarih: {tarih_iso}) | "
+                        f"Hata: {detay_err.get('error_msg')} | HTTP: {detay_err.get('status_code')} | "
+                        f"Yanıt: {detay_err.get('response_text')}"
+                    )
+                    self.record_failed_decision(k_id, tarih_iso, detay_err, karar_obj=karar, karar_tipi=k_tip)
+                    day_success = False
+                    continue
+
+                rel_path, kaydedilen_dosya = self.save_decision_file(
+                    detay_yanit,
+                    raw_id=k_id,
+                    fallback_date_str=tarih_iso,
+                    karar_obj=karar
+                )
+                gunluk_indirilen += 1
+                gunluk_islenen += 1
+
+                logger.info(f"  [+] Kaydedildi ({gunluk_islenen}/{expected_total or karar_sayisi}): {tarih_iso} | ID: {k_id} -> {rel_path}")
+
+                if max_karar and (current_total + gunluk_indirilen) >= max_karar:
+                    logger.info(f"[BİLGİ] Belirtilen indirme limitine ({max_karar}) ulaşıldı.")
+                    if day_success and expected_total > 0 and gunluk_islenen >= expected_total:
+                        self.mark_day_completed(tarih_iso, expected_total)
+                    self.ilerleme_ozeti_kaydet(tarih_iso)
+                    return gunluk_indirilen, True
+
+                if self.delay > 0:
+                    time.sleep(self.delay)
+                else:
+                    time.sleep(random.uniform(0.05, 0.15))
+
+        if expected_total > 0 and gunluk_islenen < expected_total:
+            if day_success:
+                untracked_failure = True
+            day_success = False
+            neden = f"API toplam {expected_total} karar bildirdi ancak {gunluk_islenen} karar işlenebildi."
+            logger.warning(f"[UYARI] {tarih_iso}: {neden}")
+            self.record_incomplete_day(
+                tarih_iso, neden, expected_total, gunluk_islenen, untracked_failure=untracked_failure
+            )
+        elif sayfa_hatasi_oldu:
+            neden = "Arama sayfalarından en az biri alınamadı."
+            logger.warning(f"[UYARI] {tarih_iso}: {neden}")
+            self.record_incomplete_day(
+                tarih_iso, neden, expected_total, gunluk_islenen, untracked_failure=untracked_failure
+            )
+        elif not day_success:
+            neden = "Bazı kararların detayı indirilemedi."
+            logger.warning(f"[UYARI] {tarih_iso}: {neden}")
+            self.record_incomplete_day(
+                tarih_iso, neden, expected_total, gunluk_islenen, untracked_failure=untracked_failure
+            )
+
+        if day_success:
+            self.mark_day_completed(tarih_iso, expected_total or gunluk_islenen)
+            if gunluk_indirilen > 0:
+                logger.info(f"Tamamlandı: {tarih_iso} tarihinden {gunluk_indirilen} yeni karar kaydedildi.")
+
+        return gunluk_indirilen, False
 
     def arsivle(self, baslangic_tarihi_str: Optional[str] = None, bitis_tarihi_str: Optional[str] = None, max_karar: Optional[int] = None):
         if not baslangic_tarihi_str:
@@ -832,86 +1000,15 @@ class AnayasaMahkemesiScraper:
                     current_date -= timedelta(days=1)
                     continue
 
-                karar_listesi, sayfa_hatasi_oldu, expected_total = self.gunun_kararlarini_getir(tarih_iso)
-                karar_sayisi = len(karar_listesi)
-                day_success = not sayfa_hatasi_oldu
-                gunluk_indirilen = 0
-                gunluk_islenen = 0
-
-                if karar_sayisi == 0 and not sayfa_hatasi_oldu and expected_total == 0:
-                    self.mark_day_completed(tarih_iso, 0)
-                    current_date -= timedelta(days=1)
-                    continue
-
-                if karar_sayisi > 0:
-                    logger.info(f"[{day_index}/{total_days}] Tarih: {tarih_iso} | Bulunan Karar: {karar_sayisi} (API Toplamı: {expected_total})")
-
-                    for karar in karar_listesi:
-                        k_id = str(karar.get("id") or "")
-                        if not k_id:
-                            continue
-                        k_tip = karar.get("kararTipi")
-                        dosya_adi = self.dosya_adi_olustur(k_id)
-                        clean_id = self.temizle_id_degeri(k_id)
-
-                        if k_id in self.downloaded_ids or clean_id in self.downloaded_ids or dosya_adi in self.mevcut_dosyalar:
-                            gunluk_islenen += 1
-                            self.remove_failed_decision(k_id)
-                            continue
-
-                        detay_ok, detay_yanit, detay_err = self.karar_detay_getir(k_id, k_tip)
-                        if not detay_ok or not detay_yanit:
-                            logger.error(
-                                f"[HATA] Karar detayı alınamadı (ID: {k_id}, Tarih: {tarih_iso}) | "
-                                f"Hata: {detay_err.get('error_msg')} | HTTP: {detay_err.get('status_code')} | "
-                                f"Yanıt: {detay_err.get('response_text')}"
-                            )
-                            self.record_failed_decision(k_id, tarih_iso, detay_err, karar_obj=karar, karar_tipi=k_tip)
-                            day_success = False
-                            continue
-
-                        rel_path, kaydedilen_dosya = self.save_decision_file(
-                            detay_yanit,
-                            raw_id=k_id,
-                            fallback_date_str=tarih_iso,
-                            karar_obj=karar
-                        )
-                        toplam_indirilen += 1
-                        gunluk_indirilen += 1
-                        gunluk_islenen += 1
-
-                        logger.info(f"  [+] Kaydedildi ({gunluk_islenen}/{expected_total or karar_sayisi}): {tarih_iso} | ID: {k_id} -> {rel_path}")
-
-                        if max_karar and toplam_indirilen >= max_karar:
-                            logger.info(f"[BİLGİ] Belirtilen indirme limitine ({max_karar}) ulaşıldı.")
-                            if day_success and expected_total > 0 and gunluk_islenen >= expected_total:
-                                self.mark_day_completed(tarih_iso, expected_total)
-                            self.ilerleme_ozeti_kaydet(tarih_iso)
-                            return
-
-                        if self.delay > 0:
-                            time.sleep(self.delay)
-                        else:
-                            time.sleep(random.uniform(0.05, 0.15))
-
-                if expected_total > 0 and gunluk_islenen < expected_total:
-                    day_success = False
-                    neden = f"API toplam {expected_total} karar bildirdi ancak {gunluk_islenen} karar işlenebildi."
-                    logger.warning(f"[UYARI] {tarih_iso}: {neden}")
-                    self.record_incomplete_day(tarih_iso, neden, expected_total, gunluk_islenen)
-                elif sayfa_hatasi_oldu:
-                    neden = "Arama sayfalarından en az biri alınamadı."
-                    logger.warning(f"[UYARI] {tarih_iso}: {neden}")
-                    self.record_incomplete_day(tarih_iso, neden, expected_total, gunluk_islenen)
-                elif not day_success:
-                    neden = "Bazı kararların detayı indirilemedi."
-                    logger.warning(f"[UYARI] {tarih_iso}: {neden}")
-                    self.record_incomplete_day(tarih_iso, neden, expected_total, gunluk_islenen)
-
-                if day_success:
-                    self.mark_day_completed(tarih_iso, expected_total or gunluk_islenen)
-                    if gunluk_indirilen > 0:
-                        logger.info(f"Tamamlandı: {tarih_iso} tarihinden {gunluk_indirilen} yeni karar kaydedildi.")
+                gunluk_indirilen, limit_hit = self.process_day(
+                    tarih_iso,
+                    max_karar=max_karar,
+                    current_total=toplam_indirilen,
+                    progress_label=f"[{day_index}/{total_days}]"
+                )
+                toplam_indirilen += gunluk_indirilen
+                if limit_hit:
+                    return
 
                 self.ilerleme_ozeti_kaydet(tarih_iso)
                 current_date -= timedelta(days=1)

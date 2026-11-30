@@ -14,14 +14,19 @@ import os
 import time
 import urllib.parse
 from typing import List, Dict, Any
-from selenium import webdriver
-from selenium.webdriver.chrome.options import Options
+try:
+    from selenium import webdriver
+    from selenium.webdriver.chrome.options import Options
+    SELENIUM_AVAILABLE = True
+except ImportError:
+    webdriver = None
+    Options = None
+    SELENIUM_AVAILABLE = False
 
 from dosya_indirici import (
     VARSAYILAN_HEADERS,
     HataKaydedici,
-    ham_sayfa_verisini_cikar,
-    sayfa_icerik_linklerini_getir,
+    sayfa_yukle_ve_ayristir,
     pdf_baglantisi_mi,
     pdf_dosya_adlarini_hesapla,
     kaynak_html_diske_yaz,
@@ -69,12 +74,19 @@ def hatali_belgeleri_yeniden_indir(
     gorulen_pdf_urls = set()
 
     if kat_hatalari or detay_hatalari:
-        chrome_options = Options()
-        chrome_options.add_argument("--headless=new")
-        chrome_options.add_argument("--disable-gpu")
-        chrome_options.add_argument("--no-sandbox")
-        chrome_options.add_argument(f"User-Agent={headers['User-Agent']}")
-        driver = webdriver.Chrome(options=chrome_options)
+        driver = None
+        if SELENIUM_AVAILABLE and Options is not None and webdriver is not None:
+            try:
+                chrome_options = Options()
+                chrome_options.add_argument("--headless=new")
+                chrome_options.add_argument("--disable-gpu")
+                chrome_options.add_argument("--no-sandbox")
+                chrome_options.add_argument(f"User-Agent={headers['User-Agent']}")
+                driver = webdriver.Chrome(options=chrome_options)
+            except Exception as de:
+                print(f"[!] Headless Chrome başlatılamadı ({de}), doğrudan HTTP/HTML ayrıştırıcı ile devam edilecek.")
+        else:
+            print("[!] Selenium kurulu değil, doğrudan HTTP/HTML ayrıştırıcı ile devam edilecek.")
 
         try:
             kat_kuyrugu: List[Dict[str, Any]] = []
@@ -133,11 +145,9 @@ def hatali_belgeleri_yeniden_indir(
 
                 print(f"[Kategori {idx}/{len(kat_kuyrugu)}] Yeniden taranıyor (Sayfa {sayfa}, Önceki deneme: {onceki_deneme}): {current_url}")
                 try:
-                    driver.get(current_url)
-                    time.sleep(3)
-
-                    sayfa_meta, sayfa_raw_html = ham_sayfa_verisini_cikar(driver, sayfa_url=current_url, headers=headers)
-                    links = sayfa_icerik_linklerini_getir(driver)
+                    sayfa_meta, sayfa_raw_html, links = sayfa_yukle_ve_ayristir(
+                        driver, current_url, headers=headers, bekleme_sn=3.0
+                    )
                     bulunan_detay = 0
                     bulunan_pdf = 0
                     kategori_ici_yeni = 0
@@ -260,10 +270,9 @@ def hatali_belgeleri_yeniden_indir(
                 }
                 print(f"[Detay {idx}/{len(detay_hatalari)}] Yeniden inceleniyor (Önceki deneme: {onceki_deneme}): {rapor_url}")
                 try:
-                    driver.get(rapor_url)
-                    time.sleep(2)
-                    sayfa_meta, raw_html = ham_sayfa_verisini_cikar(driver, sayfa_url=rapor_url, headers=headers)
-                    detay_links = sayfa_icerik_linklerini_getir(driver)
+                    sayfa_meta, raw_html, detay_links = sayfa_yukle_ve_ayristir(
+                        driver, rapor_url, headers=headers, bekleme_sn=2.0
+                    )
                     bulunan = 0
                     for d_link in detay_links:
                         try:

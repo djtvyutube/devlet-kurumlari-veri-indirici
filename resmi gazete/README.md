@@ -111,18 +111,29 @@ while d <= end:
 ' > mukerrerurl.txt
 ```
 
-### 2. Adım: `wget` ile Mevcut Dosyaları Atlayarak Mükerrer Kararları İndirme
+### 2.A Adım: `wget` ile Mevcut Dosyaları Atlayarak Mükerrer Kararları İndirme
 
 `--continue --no-clobber` parametreleri sayesinde diskte zaten indirilmiş olan karar ve PDF dosyalarını tekrar indirmeden yalnızca eksik/yeni mükerrer belgeleri teker teker tarayarak indirir:
 
 ```bash
-wget -r -l 1 --continue --no-clobber \
+wget -r -l 5 --continue --no-clobber \
   -e robots=off --no-check-certificate \
   --domains=resmigazete.gov.tr,www.resmigazete.gov.tr \
   -A "htm,html,pdf,png,gif" \
   -R "xml,mso,thmx,eot,woff,woff2,ttf,svg,css,js,ico" \
   --reject-regex="data\.url|%20\+|'\s*\+" \
   --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" \
+  -i mukerrerurl.txt
+```
+
+### 2.B Adım: Sadece Mükerrer Ana Fihrist Sayfalarını İndirme
+
+Alt belgelere ve eklere girmeden yalnızca mükerrer sayıların ana fihrist sayfalarını arşivlemek için kullanılır:
+
+```bash
+wget -P www.resmigazete.gov.tr --continue --no-clobber \
+  -e robots=off --no-check-certificate \
+  --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36" \
   -i mukerrerurl.txt
 ```
 

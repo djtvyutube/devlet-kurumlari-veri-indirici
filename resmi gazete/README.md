@@ -106,7 +106,7 @@ from datetime import date, timedelta
 d = date(2000, 1, 1)
 end = date.today()
 while d <= end:
-    for m in range(1, 6):
+    for m in range(1, 11):
         print(f"https://www.resmigazete.gov.tr/fihrist?tarih={d.isoformat()}&mukerrer={m}")
     d += timedelta(days=1)
 ' > mukerrerurl.txt

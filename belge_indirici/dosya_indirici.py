@@ -987,9 +987,10 @@ def raporlari_tara_ve_indir(
                             hata_kaydedici.kategori_hatasi_ekle(
                                 kat_url,
                                 sayfa,
-                                current_url,
                                 err_msg,
-                                hata_turu="bos_kategori_sayfasi"
+                                kat_bilgi=kat_bilgi,
+                                sonraki_sayfalari_tara=True,
+                                toplam_sayfa=toplam_sayfa
                             )
                         break
                 except Exception as e:

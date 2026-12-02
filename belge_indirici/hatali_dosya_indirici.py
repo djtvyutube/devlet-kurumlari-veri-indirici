@@ -234,6 +234,19 @@ def hatali_belgeleri_yeniden_indir(
                                 }
                                 bulunan_detay += 1
 
+                    if sayfa == 1 and kategori_ici_yeni == 0:
+                        err_msg = f"Kategori sayfasının ilk sayfasında hiç içerik bağlantısı bulunamadı: {current_url}"
+                        print(f"  [HATA] {err_msg}")
+                        hata_kaydedici.kategori_hatasi_ekle(
+                            kat_url,
+                            sayfa,
+                            err_msg,
+                            kat_bilgi=kat_bilgi,
+                            sonraki_sayfalari_tara=True,
+                            toplam_sayfa=toplam_sayfa
+                        )
+                        continue
+
                     hata_kaydedici.kategori_hatasi_sil(kat_url, sayfa)
                     print(f"  [+] Kategori sayfası kurtarıldı ({bulunan_detay} detay sayfası, {bulunan_pdf} doğrudan PDF bulundu).")
 

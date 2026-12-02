@@ -632,15 +632,8 @@ class YargitayScraper2:
         if not decision_id or decision_id == "None":
             return None
 
-        record_to_save = dict(raw_data)
-        if isinstance(karar_obj, dict) and karar_obj:
-            for k, v in karar_obj.items():
-                if k not in record_to_save or record_to_save.get(k) is None:
-                    record_to_save[k] = v
-            record_to_save["arama_kunyesi"] = karar_obj
-
         karar_tarihi = (
-            record_to_save.get("kararTarihi")
+            raw_data.get("kararTarihi")
             or (karar_obj.get("kararTarihi") if isinstance(karar_obj, dict) else None)
             or date_str
             or ""
@@ -677,7 +670,7 @@ class YargitayScraper2:
         tmp_file_path = f"{file_path}.tmp"
 
         with open(tmp_file_path, "w", encoding="utf-8") as f:
-            json.dump(record_to_save, f, ensure_ascii=False, indent=2)
+            json.dump(raw_data, f, ensure_ascii=False, indent=2)
         os.replace(tmp_file_path, file_path)
 
         rel_path = os.path.relpath(file_path, self.base_dir)

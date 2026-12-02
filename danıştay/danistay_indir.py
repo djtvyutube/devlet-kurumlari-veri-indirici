@@ -730,51 +730,25 @@ class DanistayScraper2:
             data_sec = detay_obj.get("data")
             if isinstance(data_sec, dict) and "content" in data_sec:
                 b64_str = data_sec.get("content") or ""
+                decoded_html = ""
                 if not b64_str:
-                    b64_err = {
-                        "status_code": 200,
-                        "error_msg": "Base64 içerik alanı ('data.content') boş geldi",
-                        "exception": "ValueError: empty base64 content",
-                        "response_text": json.dumps(detay_obj, ensure_ascii=False),
-                        "kalici_hata": False
-                    }
-                    logger.error(f"[HATA] Karar Base64 içeriği boş (ID: {doc_id}) -> hata.json'a kaydediliyor.")
-                    self.record_failed_decision(doc_id, date_str, b64_err, karar_obj=karar_obj)
-                    return None
-
-                try:
-                    raw_bytes = base64.b64decode(b64_str, validate=True)
-                except Exception:
+                    logger.warning(f"[UYARI] Karar Base64 içeriği boş (ID: {doc_id}); ham yanıt korunup content_html boş bırakılıyor.")
+                else:
+                    raw_bytes = None
                     try:
-                        padding = (4 - (len(b64_str.strip()) % 4)) % 4
-                        raw_bytes = base64.b64decode(b64_str.strip() + ("=" * padding))
-                    except Exception as b64_exc:
-                        exc_str = f"{type(b64_exc).__name__}: {b64_exc}"
-                        b64_err = {
-                            "status_code": 200,
-                            "error_msg": f"Base64 çözme (b64decode) hatası: {exc_str}",
-                            "exception": exc_str,
-                            "response_text": json.dumps(detay_obj, ensure_ascii=False),
-                            "kalici_hata": False
-                        }
-                        logger.error(f"[HATA] Karar Base64 çözülemedi (ID: {doc_id}): {exc_str} -> hata.json'a kaydediliyor.")
-                        self.record_failed_decision(doc_id, date_str, b64_err, karar_obj=karar_obj)
-                        return None
+                        raw_bytes = base64.b64decode(b64_str, validate=True)
+                    except Exception:
+                        try:
+                            padding = (4 - (len(b64_str.strip()) % 4)) % 4
+                            raw_bytes = base64.b64decode(b64_str.strip() + ("=" * padding))
+                        except Exception as b64_exc:
+                            logger.warning(f"[UYARI] Karar Base64 çözülemedi (ID: {doc_id}): {type(b64_exc).__name__}: {b64_exc}; ham yanıt kaydediliyor.")
 
-                try:
-                    decoded_html = raw_bytes.decode("utf-8", errors="strict")
-                except UnicodeDecodeError as ude:
-                    exc_str = f"{type(ude).__name__}: {ude}"
-                    b64_err = {
-                        "status_code": 200,
-                        "error_msg": f"Base64 içeriği geçerli UTF-8 olarak çözülemedi: {exc_str}",
-                        "exception": exc_str,
-                        "response_text": json.dumps(detay_obj, ensure_ascii=False),
-                        "kalici_hata": False
-                    }
-                    logger.error(f"[HATA] Karar Base64 UTF-8 decode hatası (ID: {doc_id}): {exc_str} -> hata.json'a kaydediliyor.")
-                    self.record_failed_decision(doc_id, date_str, b64_err, karar_obj=karar_obj)
-                    return None
+                    if raw_bytes is not None:
+                        try:
+                            decoded_html = raw_bytes.decode("utf-8", errors="strict")
+                        except UnicodeDecodeError as ude:
+                            logger.warning(f"[UYARI] Karar Base64 içeriği UTF-8 değil (ID: {doc_id}): {type(ude).__name__}: {ude}; ham yanıt kaydediliyor.")
 
                 data_sec["content_html"] = decoded_html
 

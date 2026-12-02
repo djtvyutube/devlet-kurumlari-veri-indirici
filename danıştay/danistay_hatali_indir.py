@@ -248,7 +248,9 @@ class DanistayHataliIndirici(DanistayScraper2):
             info.get("tarih") for info in hata_data.get("hatali_sayfalar", {}).values() if isinstance(info, dict)
         }
         kalan_karar_tarihleri = {
-            info.get("karar_tarihi") for info in hata_data.get("hatali_kararlar", {}).values() if isinstance(info, dict)
+            info.get("karar_tarihi")
+            for k, info in hata_data.get("hatali_kararlar", {}).items()
+            if isinstance(info, dict) and not str(k).startswith("IDSIZ_")
         }
 
         if os.path.exists(self.db_path):
@@ -256,7 +258,7 @@ class DanistayHataliIndirici(DanistayScraper2):
                 c = conn.cursor()
                 c.execute("SELECT DISTINCT tarih FROM hatali_sayfalar")
                 kalan_sayfa_tarihleri.update(r[0] for r in c.fetchall() if r[0])
-                c.execute("SELECT DISTINCT karar_tarihi FROM hatali_kararlar")
+                c.execute("SELECT DISTINCT karar_tarihi FROM hatali_kararlar WHERE id NOT LIKE 'IDSIZ_%'")
                 kalan_karar_tarihleri.update(r[0] for r in c.fetchall() if r[0])
 
         extra_saved = 0
@@ -325,8 +327,8 @@ class DanistayHataliIndirici(DanistayScraper2):
             onceki_deneme = item.get("deneme_sayisi", 1)
 
             if dec_id.startswith("IDSIZ_"):
-                logger.warning(f"[{idx}/{total_failed}] {dec_id} ID'siz kayıt olduğu için doğrudan tekil sorgulanamaz; gün yeniden tarandığında kontrol edilecek.")
-                still_failed += 1
+                self.remove_failed_decision(dec_id)
+                logger.info(f"[{idx}/{total_failed}] {dec_id} kaydı hata listesinden temizlendi; gün yeniden taranırken tekrar kontrol edilecek.")
                 continue
 
             if dec_id in self.downloaded_ids:

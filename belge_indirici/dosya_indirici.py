@@ -49,6 +49,10 @@ class _HamHtmlVeriVeLinkAyristirici(HTMLParser):
         "navbar", "header", "footer", "top-bar", "topbar",
         "site-header", "site-footer", "main-menu", "menu", "navigation", "breadcrumb"
     )
+    VOID_TAGS = {
+        "area", "base", "br", "col", "embed", "hr", "img",
+        "input", "link", "meta", "param", "source", "track", "wbr"
+    }
 
     def __init__(self):
         super().__init__()
@@ -80,7 +84,8 @@ class _HamHtmlVeriVeLinkAyristirici(HTMLParser):
         attr_dict = {k.lower(): (v or "") for k, v in attrs if k}
         cls_id = f"{attr_dict.get('class', '')} {attr_dict.get('id', '')} {attr_dict.get('role', '')}".lower()
         is_nav = (tag_l in self.NAV_TAGS) or any(kw in cls_id for kw in self.NAV_KEYWORDS)
-        self.stack.append((tag_l, is_nav))
+        if tag_l not in self.VOID_TAGS:
+            self.stack.append((tag_l, is_nav))
 
         if tag_l == "title":
             self.in_title = True
@@ -161,11 +166,12 @@ class _SozlukLinkAdaptoru:
         return self._data.get(name)
 
 
-def ham_htmlden_veri_ve_linkleri_cikar(raw_html: str) -> Tuple[Dict[str, Any], List[_SozlukLinkAdaptoru]]:
+def ham_htmlden_veri_ve_linkleri_cikar(raw_html: Any) -> Tuple[Dict[str, Any], List[_SozlukLinkAdaptoru]]:
     parser = _HamHtmlVeriVeLinkAyristirici()
     if raw_html:
+        html_text = raw_html.decode("utf-8", errors="replace") if isinstance(raw_html, bytes) else str(raw_html)
         try:
-            parser.feed(raw_html)
+            parser.feed(html_text)
         except Exception:
             pass
     meta = {
@@ -239,14 +245,18 @@ def pdf_dosya_adlarini_hesapla(pdf_kayit: Dict[str, Any]) -> Tuple[str, str]:
     return orijinal_dosya_adi, filename
 
 
-def kaynak_html_diske_yaz(cikti_klasoru: str, filename: str, raw_html: Optional[str]) -> Optional[str]:
+def kaynak_html_diske_yaz(cikti_klasoru: str, filename: str, raw_html: Optional[Any]) -> Optional[str]:
     detay_html_dosya_adi = f"{filename}.source.html"
     detay_html_dosya_yolu = os.path.join(cikti_klasoru, detay_html_dosya_adi)
     if raw_html:
         try:
             tmp_html_yolu = f"{detay_html_dosya_yolu}.tmp"
-            with open(tmp_html_yolu, "w", encoding="utf-8") as hf:
-                hf.write(raw_html)
+            if isinstance(raw_html, bytes):
+                with open(tmp_html_yolu, "wb") as hf:
+                    hf.write(raw_html)
+            else:
+                with open(tmp_html_yolu, "w", encoding="utf-8") as hf:
+                    hf.write(str(raw_html))
             os.replace(tmp_html_yolu, detay_html_dosya_yolu)
             return os.path.relpath(detay_html_dosya_yolu, cikti_klasoru).replace("\\", "/")
         except Exception as he:
@@ -256,19 +266,14 @@ def kaynak_html_diske_yaz(cikti_klasoru: str, filename: str, raw_html: Optional[
     return None
 
 
-def sunucu_ham_html_indir(url: str, headers: Optional[Dict[str, str]] = None) -> Optional[str]:
+def sunucu_ham_html_indir(url: str, headers: Optional[Dict[str, str]] = None) -> Optional[bytes]:
     if not url:
         return None
     istek_headers = headers or VARSAYILAN_HEADERS
     try:
         req = urllib.request.Request(url, headers=istek_headers)
         with urllib.request.urlopen(req, timeout=30) as resp:
-            raw_bytes = resp.read()
-            charset = resp.headers.get_content_charset() or "utf-8"
-            try:
-                return raw_bytes.decode(charset, errors="replace")
-            except LookupError:
-                return raw_bytes.decode("utf-8", errors="replace")
+            return resp.read()
     except Exception:
         return None
 
@@ -976,6 +981,16 @@ def raporlari_tara_ve_indir(
                         )
                         sayfa += 1
                     else:
+                        if sayfa == 1:
+                            err_msg = f"Kategori sayfasının ilk sayfasında hiç içerik bağlantısı bulunamadı: {current_url}"
+                            print(f"  [HATA] {err_msg}")
+                            hata_kaydedici.kategori_hatasi_ekle(
+                                kat_url,
+                                sayfa,
+                                current_url,
+                                err_msg,
+                                hata_turu="bos_kategori_sayfasi"
+                            )
                         break
                 except Exception as e:
                     err_msg = f"{type(e).__name__}: {e}"

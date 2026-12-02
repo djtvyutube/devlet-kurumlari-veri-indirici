@@ -829,12 +829,8 @@ class AnayasaMahkemesiScraper:
         hedef_dosya_yolu = os.path.join(hedef_klasor, dosya_adi)
         gecici_dosya_yolu = f"{hedef_dosya_yolu}.tmp"
 
-        kaydedilecek_veri = dict(detay_yanit) if isinstance(detay_yanit, dict) else {"data": detay_yanit}
-        if isinstance(karar_obj, dict) and karar_obj:
-            kaydedilecek_veri["arama_kunyesi"] = karar_obj
-
         with open(gecici_dosya_yolu, "w", encoding="utf-8") as f:
-            json.dump(kaydedilecek_veri, f, ensure_ascii=False, indent=4)
+            json.dump(detay_yanit, f, ensure_ascii=False, indent=4)
         os.replace(gecici_dosya_yolu, hedef_dosya_yolu)
 
         rel_path = os.path.relpath(hedef_dosya_yolu, self.root_output_dir).replace("\\", "/")

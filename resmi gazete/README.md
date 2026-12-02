@@ -91,11 +91,48 @@ wget -P www.resmigazete.gov.tr --continue --no-clobber \
 
 ---
 
+## 3. Yöntem: Mükerrer Kararları İndirme (Brute-Force)
+
+Resmî Gazete'nin aynı gün içinde yayımlanan 1., 2., 3. vb. mükerrer sayıları doğrudan `/fihrist?tarih=YYYY-MM-DD&mukerrer=N` (örnek: `https://www.resmigazete.gov.tr/fihrist?tarih=2026-10-27&mukerrer=1`) adresinde barındırılır. Günlük normal fihrist taraması bu mükerrer sayıları otomatik olarak kapsamaz; bu nedenle her tarih için mükerrer numaraları sırayla denenerek indirilir.
+
+### 1. Adım: Mükerrer URL Listesini Oluşturma (`mukerrerurl.txt`)
+
+Her gün için 1'den 5'e kadar olan mükerrer adreslerini üretip `mukerrerurl.txt` dosyasına yazar (istenirse `range(1, 6)` aralığı veya başlangıç tarihi değiştirilebilir):
+
+```bash
+python3 -c '
+from datetime import date, timedelta
+d = date(2000, 1, 1)
+end = date.today()
+while d <= end:
+    for m in range(1, 6):
+        print(f"https://www.resmigazete.gov.tr/fihrist?tarih={d.isoformat()}&mukerrer={m}")
+    d += timedelta(days=1)
+' > mukerrerurl.txt
+```
+
+### 2. Adım: `wget` ile Mevcut Dosyaları Atlayarak Mükerrer Kararları İndirme
+
+`--continue --no-clobber` parametreleri sayesinde diskte zaten indirilmiş olan karar ve PDF dosyalarını tekrar indirmeden yalnızca eksik/yeni mükerrer belgeleri teker teker tarayarak indirir:
+
+```bash
+wget -r -l 1 --continue --no-clobber \
+  -e robots=off --no-check-certificate \
+  --domains=resmigazete.gov.tr,www.resmigazete.gov.tr \
+  -A "htm,html,pdf,png,gif" \
+  -R "xml,mso,thmx,eot,woff,woff2,ttf,svg,css,js,ico" \
+  --reject-regex="data\.url|%20\+|'\s*\+" \
+  --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" \
+  -i mukerrerurl.txt
+```
+
+---
+
 ## Parametrelerin Açıklaması (Ne İşe Yarıyor?)
 
 | Parametre | Ne İşe Yarar? |
 | :--- | :--- |
-| `-i arsiv_urls.txt` / `-i urls.txt` | İndirilecek URL adreslerini belirtilen metin dosyasından satır satır okur. |
+| `-i arsiv_urls.txt` / `-i urls.txt` / `-i mukerrerurl.txt` | İndirilecek URL adreslerini belirtilen metin dosyasından satır satır okur. |
 | `--continue` (`-c`) | Yarım kalmış veya bağlantı kopması nedeniyle kesilmiş büyük PDF/HTML dosyalarını baştan indirmek yerine kaldığı bayttan tamamlar. |
 | `--no-clobber` (`-nc`) | Diskte zaten tam olarak indirilmiş olan dosyaları tekrar indirmez ve üzerine yazmaz. İşlemi durdurup tekrar başlattığınızda kaldığı yerden devam etmesini sağlar. |
 | `-r` (`--recursive`) | Sayfa içindeki bağlantıları takip ederek alt sayfalara/belgelere dallanma (özyinelemeli tarama) özelliğini açar. |

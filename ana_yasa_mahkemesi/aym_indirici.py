@@ -36,11 +36,17 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from ortak_izleme import IlerlemeIzleyici, log_dosyasi_bagla
+
 logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s",
     datefmt="%H:%M:%S"
 )
+log_dosyasi_bagla("aym.log", use_logging=True)
 logger = logging.getLogger("AYM")
 
 
@@ -1009,6 +1015,7 @@ class AnayasaMahkemesiScraper:
         day_index = 0
         tarih_iso = current_date.strftime("%Y-%m-%d")
         self.aktif_tarih = tarih_iso
+        izleyici = IlerlemeIzleyici("AYM", self.root_output_dir, toplam=total_days)
 
         try:
             while current_date >= end_date:
@@ -1018,6 +1025,17 @@ class AnayasaMahkemesiScraper:
 
                 if self.is_day_completed(tarih_iso):
                     logger.info(f"[{day_index}/{total_days}] {tarih_iso} daha önce tamamlanmış, atlanıyor.")
+                    izleyici.kaydet(
+                        islenen=day_index,
+                        indirilen=toplam_indirilen,
+                        son_islenen=tarih_iso,
+                        ek_alanlar={
+                            "toplam_arsiv_karar": len(self.downloaded_ids),
+                            "idlist_dosyasi": "idlist.json",
+                            "hata_dosyasi": "hata.json",
+                            "veritabani_dosyasi": "archive_state.db",
+                        },
+                    )
                     current_date -= timedelta(days=1)
                     continue
 
@@ -1028,10 +1046,21 @@ class AnayasaMahkemesiScraper:
                     progress_label=f"[{day_index}/{total_days}]"
                 )
                 toplam_indirilen += gunluk_indirilen
+                izleyici.kaydet(
+                    islenen=day_index,
+                    indirilen=toplam_indirilen,
+                    son_islenen=tarih_iso,
+                    ek_alanlar={
+                        "toplam_arsiv_karar": len(self.downloaded_ids),
+                        "idlist_dosyasi": "idlist.json",
+                        "hata_dosyasi": "hata.json",
+                        "veritabani_dosyasi": "archive_state.db",
+                    },
+                )
+                logger.info(f"[İLERLEME] {izleyici.ozet_metni()}")
                 if limit_hit:
                     return
 
-                self.ilerleme_ozeti_kaydet(tarih_iso)
                 current_date -= timedelta(days=1)
                 time.sleep(0.05)
 

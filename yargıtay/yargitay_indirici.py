@@ -29,11 +29,17 @@ from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, Tuple
 import requests
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from ortak_izleme import IlerlemeIzleyici, log_dosyasi_bagla
+
 logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s",
     datefmt="%H:%M:%S"
 )
+log_dosyasi_bagla("yargitay.log", use_logging=True)
 logger = logging.getLogger("Yargitay")
 
 
@@ -876,6 +882,7 @@ class YargitayScraper2:
         total_days = (self.end_date - self.start_date).days + 1
         day_idx = 0
         total_downloaded = 0
+        izleyici = IlerlemeIzleyici("Yargitay", self.base_dir, toplam=total_days)
 
         while current_dt >= self.start_date:
             day_idx += 1
@@ -883,6 +890,17 @@ class YargitayScraper2:
 
             if self.is_day_completed(date_str):
                 logger.info(f"[{day_idx}/{total_days}] {date_str} daha önce tamamlanmış, atlanıyor.")
+                izleyici.kaydet(
+                    islenen=day_idx,
+                    indirilen=total_downloaded,
+                    son_islenen=date_str,
+                    ek_alanlar={
+                        "toplam_arsiv_karar": len(self.downloaded_ids),
+                        "idlist_dosyasi": "idlist.json",
+                        "hata_dosyasi": "hata.json",
+                        "veritabani_dosyasi": "archive_state.db",
+                    },
+                )
                 current_dt -= timedelta(days=1)
                 continue
 
@@ -890,6 +908,18 @@ class YargitayScraper2:
             try:
                 saved_in_day, limit_reached = self.process_day(date_str, max_karar=max_karar, current_total=total_downloaded)
                 total_downloaded += saved_in_day
+                izleyici.kaydet(
+                    islenen=day_idx,
+                    indirilen=total_downloaded,
+                    son_islenen=date_str,
+                    ek_alanlar={
+                        "toplam_arsiv_karar": len(self.downloaded_ids),
+                        "idlist_dosyasi": "idlist.json",
+                        "hata_dosyasi": "hata.json",
+                        "veritabani_dosyasi": "archive_state.db",
+                    },
+                )
+                logger.info(f"[İLERLEME] {izleyici.ozet_metni()}")
                 if limit_reached:
                     break
             except KeyboardInterrupt:

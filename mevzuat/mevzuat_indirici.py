@@ -62,6 +62,13 @@ def log(msg, level: Optional[str] = None):
     print(f"[{time.strftime('%H:%M:%S')}] [{level}] [Mevzuat] {text}", flush=True)
 
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from ortak_izleme import IlerlemeIzleyici, log_dosyasi_bagla
+log_dosyasi_bagla("mevzuat.log", use_logging=False, tee_stdio=True)
+
+
 def _now_utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -531,6 +538,7 @@ def cmd_fetch(args):
 
     lock = threading.Lock()
     stats = {"ok": 0, "missing": 0, "not_pdf": 0, "error": 0, "bytes": 0}
+    izleyici = IlerlemeIzleyici("Mevzuat", str(out), toplam=len(jobs))
     t0 = time.time()
     with status_log.open("a", encoding="utf-8") as logf, ThreadPoolExecutor(args.workers) as ex:
         futs = {ex.submit(fetch_one, ca, out, k, u, r, args.delay): (d, k, u, r) for d, k, u, r in jobs}
@@ -576,11 +584,23 @@ def cmd_fetch(args):
                 logf.write(json.dumps(log_record, ensure_ascii=False) + "\n")
                 logf.flush()
             if i % 50 == 0 or i == len(jobs):
-                el = time.time() - t0
-                eta = el / i * (len(jobs) - i)
-                log(f"{i:>6}/{len(jobs)} ({100 * i / len(jobs):5.1f}%)  ok={stats['ok']} "
-                    f"missing={stats['missing']} not_pdf={stats['not_pdf']} error={stats['error']}  "
-                    f"{stats['bytes'] / 1e9:.2f} GB  ETA {eta / 3600:.1f} sa")
+                izleyici.kaydet(
+                    islenen=i,
+                    indirilen=stats["ok"],
+                    son_islenen=rel,
+                    toplam=len(jobs),
+                    ek_alanlar={
+                        "hata_sayisi": stats["error"] + stats["not_pdf"],
+                        "eksik_sayisi": stats["missing"],
+                        "indirilen_gb": round(stats["bytes"] / 1e9, 3),
+                        "hata_dosyasi": "hata.json",
+                    },
+                )
+                log(
+                    f"[İLERLEME] {izleyici.ozet_metni()} | ok={stats['ok']} "
+                    f"missing={stats['missing']} not_pdf={stats['not_pdf']} error={stats['error']} "
+                    f"({stats['bytes'] / 1e9:.2f} GB)"
+                )
     log(f"fetch bitti: {stats}")
 
 

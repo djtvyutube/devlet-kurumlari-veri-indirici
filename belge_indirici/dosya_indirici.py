@@ -8,6 +8,7 @@ metadata JSON kayıtlarını indirir.
 """
 
 import argparse
+from collections import deque
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -22,6 +23,11 @@ from html.parser import HTMLParser
 import urllib.error
 import urllib.parse
 import urllib.request
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from ortak_izleme import IlerlemeIzleyici, log_dosyasi_bagla
 try:
     from selenium import webdriver
     from selenium.webdriver.chrome.options import Options
@@ -818,7 +824,8 @@ def raporlari_tara_ve_indir(
     toplam_sayfa: Optional[int],
     cikti_klasoru: str,
     kategori_kalibi: str = "/reports/category/",
-    detay_kalibi: str = "/reports/"
+    detay_kalibi: str = "/reports/",
+    derinlik: int = 0
 ):
     if not os.path.exists(cikti_klasoru):
         os.makedirs(cikti_klasoru, exist_ok=True)
@@ -1094,9 +1101,66 @@ def raporlari_tara_ve_indir(
                 print(f"  [-] Detay sayfası okunamadı ({rapor_url}): {err_msg}")
                 hata_kaydedici.detay_hatasi_ekle(rapor_url, err_msg, kaynak_meta=kaynak_meta)
 
+        if derinlik and derinlik > 0:
+            print(f"\n[*] Derinlikli tarama başlatılıyor (maksimum derinlik: {derinlik}, aynı domain)...")
+            izinli_domainler = {urllib.parse.urlparse(u).netloc for u in url_listesi if u}
+            ziyaret_edilen_sayfalar = set()
+            bfs_kuyruk = deque((u, 0) for u in url_listesi if u)
+            while bfs_kuyruk:
+                sayfa_url, seviye = bfs_kuyruk.popleft()
+                norm_url = sayfa_url.split("#")[0]
+                if norm_url in ziyaret_edilen_sayfalar:
+                    continue
+                ziyaret_edilen_sayfalar.add(norm_url)
+                try:
+                    sayfa_meta, raw_html, sayfa_links = sayfa_ac_ve_oku(
+                        driver, norm_url, headers=headers, bekleme_sn=1.0
+                    )
+                except Exception as e:
+                    print(f"  [-] Derinlikli tarama sayfası okunamadı (seviye {seviye}, {norm_url}): {type(e).__name__}: {e}")
+                    continue
+
+                parsed_cur = urllib.parse.urlparse(norm_url)
+                for lnk in sayfa_links:
+                    try:
+                        href = lnk.get_attribute("href")
+                    except Exception:
+                        continue
+                    if not href:
+                        continue
+                    hedef = urllib.parse.urljoin(norm_url, href).split("#")[0]
+                    parsed_hedef = urllib.parse.urlparse(hedef)
+                    if parsed_hedef.scheme not in ("http", "https"):
+                        continue
+                    if pdf_baglantisi_mi(lnk, hedef, detay_kalibi=detay_kalibi):
+                        if hedef not in gorulen_pdf_urls:
+                            gorulen_pdf_urls.add(hedef)
+                            kayit = {
+                                "kaynak_domain": parsed_cur.netloc,
+                                "ana_giris_url": norm_url,
+                                "kategori_url": norm_url,
+                                "kategori_adi": slug_baslik_coz(norm_url),
+                                "bulundugu_liste_sayfasi_url": norm_url,
+                                "bulundugu_sayfa_no": 1,
+                                "rapor_detay_sayfasi_url": norm_url,
+                                "pdf_indirme_url": hedef,
+                                "indirme_link_metni": lnk.text,
+                                "indirme_link_title_attr": lnk.get_attribute("title"),
+                                "belge_bilgisi": sayfa_meta,
+                                "_detay_raw_html": raw_html,
+                            }
+                            _, hedef_fname = pdf_dosya_adlarini_hesapla(kayit)
+                            kaydedilen_html = kaynak_html_diske_yaz(cikti_klasoru, hedef_fname, raw_html)
+                            if kaydedilen_html:
+                                kayit["detay_sayfasi_ham_html_dosyasi"] = kaydedilen_html
+                            gercek_pdf_kayitlari.append(kayit)
+                    elif seviye < derinlik and parsed_hedef.netloc in izinli_domainler and hedef not in ziyaret_edilen_sayfalar:
+                        bfs_kuyruk.append((hedef, seviye + 1))
+
         print(f"\n[*] Toplam {len(gercek_pdf_kayitlari)} adet PDF bağlantısı tespit edildi.")
         print("[*] İndirme işlemi başlatılıyor...\n")
 
+        izleyici = IlerlemeIzleyici("BelgeIndirici", cikti_klasoru, toplam=len(gercek_pdf_kayitlari))
         for i, pdf_kayit in enumerate(gercek_pdf_kayitlari):
             sira_str = f"[{i+1}/{len(gercek_pdf_kayitlari)}]"
             meta = tek_pdf_indir_ve_kaydet(
@@ -1108,6 +1172,14 @@ def raporlari_tara_ve_indir(
             )
             if meta:
                 tum_metadatalar.append(meta)
+            izleyici.kaydet(
+                islenen=i + 1,
+                indirilen=len(tum_metadatalar),
+                son_islenen=pdf_kayit.get("pdf_indirme_url", ""),
+                toplam=len(gercek_pdf_kayitlari),
+                ek_alanlar={"hata_dosyasi": "hata.json"},
+            )
+            print(f"    [İLERLEME] {izleyici.ozet_metni()}")
 
     except Exception as e:
         err_msg = f"{type(e).__name__}: {e}"
@@ -1170,12 +1242,21 @@ if __name__ == "__main__":
         default="/reports/",
         help="Rapor detay sayfalarını tespit etmek için URL alt dizgesi (varsayılan: /reports/)"
     )
+    parser.add_argument(
+        "-d",
+        "--depth",
+        type=int,
+        default=0,
+        help="Aynı domain içinde alt linklere inilecek maksimum derinlik (varsayılan: 0 = sadece kategori/detay modu)"
+    )
 
     args = parser.parse_args()
+    log_dosyasi_bagla("belge_indirici.log", use_logging=False, tee_stdio=True)
     raporlari_tara_ve_indir(
         url_listesi=args.urls,
         toplam_sayfa=args.sayfa,
         cikti_klasoru=args.cikti,
         kategori_kalibi=args.category_pattern,
-        detay_kalibi=args.detail_pattern
+        detay_kalibi=args.detail_pattern,
+        derinlik=args.depth
     )

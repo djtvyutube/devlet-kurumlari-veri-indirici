@@ -12,6 +12,18 @@ import sys
 import time
 import json
 import sqlite3
+from contextlib import contextmanager
+
+
+@contextmanager
+def _db_connect(db_path: str):
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
 import logging
 import argparse
 from typing import Optional, Dict, Any, List
@@ -34,7 +46,7 @@ class YargitayHataliIndirici(YargitayScraper2):
         skipped_404 = 0
 
         if os.path.exists(self.db_path):
-            with sqlite3.connect(self.db_path) as conn:
+            with _db_connect(self.db_path) as conn:
                 c = conn.cursor()
                 c.execute("""
                     SELECT id, karar_tarihi, arama_kunyesi, http_kodu, kalici_hata, deneme_sayisi
@@ -94,7 +106,7 @@ class YargitayHataliIndirici(YargitayScraper2):
         pages_by_key: Dict[str, Dict[str, Any]] = {}
 
         if os.path.exists(self.db_path):
-            with sqlite3.connect(self.db_path) as conn:
+            with _db_connect(self.db_path) as conn:
                 c = conn.cursor()
                 c.execute("SELECT tarih, sayfa, sayfa_boyutu, deneme_sayisi FROM hatali_sayfalar ORDER BY tarih DESC, sayfa ASC")
                 for tarih, sayfa, sayfa_boyutu, deneme_sayisi in c.fetchall():
@@ -127,7 +139,7 @@ class YargitayHataliIndirici(YargitayScraper2):
     def _count_saved_decisions_for_date(self, date_str: str) -> int:
         if not os.path.exists(self.db_path):
             return 0
-        with sqlite3.connect(self.db_path) as conn:
+        with _db_connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute("SELECT COUNT(*) FROM indirilen_kararlar WHERE karar_tarihi = ?", (date_str,))
             row = c.fetchone()
@@ -241,7 +253,7 @@ class YargitayHataliIndirici(YargitayScraper2):
         }
 
         if os.path.exists(self.db_path):
-            with sqlite3.connect(self.db_path) as conn:
+            with _db_connect(self.db_path) as conn:
                 c = conn.cursor()
                 c.execute("SELECT DISTINCT tarih FROM hatali_sayfalar")
                 kalan_sayfa_tarihleri.update(r[0] for r in c.fetchall() if r[0])

@@ -11,6 +11,18 @@ import time
 import json
 import shutil
 import sqlite3
+from contextlib import contextmanager
+
+
+@contextmanager
+def _db_connect(db_path: str):
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
 import logging
 import argparse
 from datetime import datetime, timedelta
@@ -103,7 +115,7 @@ class YargitayScraper2:
         return any(k in low for k in guvenlik_kelimeleri)
 
     def init_db(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with _db_connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute("""
                 CREATE TABLE IF NOT EXISTS indirilen_kararlar (
@@ -163,7 +175,7 @@ class YargitayScraper2:
             conn.commit()
 
     def _load_existing_ids(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with _db_connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute("SELECT id FROM indirilen_kararlar")
             for row in c.fetchall():
@@ -194,7 +206,7 @@ class YargitayScraper2:
                         disk_new.append((dec_id, k_tarihi, y, m, d, rel_path, now_str))
 
         if disk_new:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db_connect(self.db_path) as conn:
                 c = conn.cursor()
                 c.executemany("""
                     INSERT OR IGNORE INTO indirilen_kararlar
@@ -213,7 +225,7 @@ class YargitayScraper2:
 
     def _rebuild_idlist_from_db(self):
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with _db_connect(self.db_path) as conn:
                 c = conn.cursor()
                 c.execute("SELECT id, dosya_yolu, eklenme_tarihi FROM indirilen_kararlar")
                 rows = c.fetchall()
@@ -306,13 +318,13 @@ class YargitayScraper2:
             logger.error(f"hata.json kaydedilirken hata oluştu: {e}")
 
     def is_day_completed(self, date_str: str) -> bool:
-        with sqlite3.connect(self.db_path) as conn:
+        with _db_connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute("SELECT 1 FROM tamamlanan_gunler WHERE tarih = ?", (date_str,))
             return c.fetchone() is not None
 
     def mark_day_completed(self, date_str: str, count: int):
-        with sqlite3.connect(self.db_path) as conn:
+        with _db_connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute(
                 "INSERT OR REPLACE INTO tamamlanan_gunler (tarih, toplam_karar, tamamlanma_zamani) VALUES (?, ?, ?)",
@@ -362,7 +374,7 @@ class YargitayScraper2:
         response_text = error_info.get("response_text")
         is_permanent = 1 if (status_code == 404 or error_info.get("kalici_hata")) else 0
 
-        with sqlite3.connect(self.db_path) as conn:
+        with _db_connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute("""
                 INSERT INTO hatali_kararlar (
@@ -399,7 +411,7 @@ class YargitayScraper2:
         self._save_hata_json(hata_data)
 
     def remove_failed_decision(self, dec_id: str):
-        with sqlite3.connect(self.db_path) as conn:
+        with _db_connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute("DELETE FROM hatali_kararlar WHERE id = ?", (str(dec_id),))
             conn.commit()
@@ -423,7 +435,7 @@ class YargitayScraper2:
         response_text = error_info.get("response_text")
         eff_page_size = int(page_size if page_size is not None else self.page_size)
 
-        with sqlite3.connect(self.db_path) as conn:
+        with _db_connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute("""
                 INSERT INTO hatali_sayfalar (
@@ -458,7 +470,7 @@ class YargitayScraper2:
         self._save_hata_json(hata_data)
 
     def remove_failed_search_page(self, date_str: str, page: int):
-        with sqlite3.connect(self.db_path) as conn:
+        with _db_connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute("DELETE FROM hatali_sayfalar WHERE tarih = ? AND sayfa = ?", (date_str, page))
             conn.commit()
@@ -679,7 +691,7 @@ class YargitayScraper2:
     def _record_decision_to_db(self, dec_id: str, karar_tarihi: str, y: str, m: str, d: str, saved_path: str):
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         clean_path = saved_path.replace("\\", "/")
-        with sqlite3.connect(self.db_path) as conn:
+        with _db_connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute("""
                 INSERT OR REPLACE INTO indirilen_kararlar

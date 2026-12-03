@@ -210,6 +210,7 @@ class AnayasaMahkemesiHataliIndirici(AnayasaMahkemesiScraper):
                         "response_text": json.dumps(karar, ensure_ascii=False) if isinstance(karar, dict) else str(karar),
                         "kalici_hata": False
                     }
+                    logger.error(f"[HATA] {tarih_iso}: {missing_err['error_msg']}")
                     self.record_failed_decision(
                         synthetic_id,
                         tarih_iso,

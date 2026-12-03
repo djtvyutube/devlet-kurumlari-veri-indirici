@@ -31,7 +31,7 @@ import requests
 
 logging.basicConfig(
     level=logging.INFO,
-    format="[%(asctime)s] [%(levelname)s] %(message)s",
+    format="[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s",
     datefmt="%H:%M:%S"
 )
 logger = logging.getLogger("Yargitay")
@@ -310,9 +310,21 @@ class YargitayScraper2:
 
     def _save_hata_json(self, data: Dict[str, Any]):
         try:
+            payload = {
+                "modul": "Yargitay",
+                "guncelleme_zamani": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "toplam_hata": (
+                    len(data.get("hatali_kararlar", {}))
+                    + len(data.get("hatali_sayfalar", {}))
+                    + len(data.get("eksik_gunler", {}))
+                ),
+                "hatali_kararlar": data.get("hatali_kararlar", {}),
+                "hatali_sayfalar": data.get("hatali_sayfalar", {}),
+                "eksik_gunler": data.get("eksik_gunler", {}),
+            }
             tmp_path = f"{self.hata_json_path}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(payload, f, ensure_ascii=False, indent=2)
             os.replace(tmp_path, self.hata_json_path)
         except Exception as e:
             logger.error(f"hata.json kaydedilirken hata oluştu: {e}")
@@ -884,7 +896,14 @@ class YargitayScraper2:
                 logger.info("\nKullanıcı tarafından durduruldu.")
                 sys.exit(0)
             except Exception as e:
-                logger.error(f"{date_str} işlenirken hata: {e}", exc_info=True)
+                logger.error(f"[HATA] {date_str} işlenirken beklenmeyen hata: {e}", exc_info=True)
+                self.record_incomplete_day(
+                    date_str,
+                    f"Gün işlenirken beklenmeyen hata: {type(e).__name__}: {e}",
+                    expected_total=0,
+                    processed_count=0,
+                    untracked_failure=True
+                )
                 time.sleep(3)
 
             current_dt -= timedelta(days=1)

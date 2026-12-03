@@ -49,8 +49,17 @@ _tls = threading.local()
 _hata_lock = threading.Lock()
 
 
-def log(msg):
-    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+def log(msg, level: Optional[str] = None):
+    text = str(msg)
+    if level is None:
+        upper = text.lstrip().upper()
+        if upper.startswith(("[HATA]", "[KRİTİK]", "[KRITIK]")):
+            level = "ERROR"
+        elif upper.startswith("[UYARI]"):
+            level = "WARNING"
+        else:
+            level = "INFO"
+    print(f"[{time.strftime('%H:%M:%S')}] [{level}] [Mevzuat] {text}", flush=True)
 
 
 def _now_utc_iso() -> str:
@@ -85,9 +94,16 @@ def _load_hata_json(out: Path) -> Dict[str, Any]:
 def _save_hata_json(out: Path, data: Dict[str, Any]):
     hata_path = out / "hata.json"
     tmp_path = out / "hata.json.tmp"
+    payload = {
+        "modul": "Mevzuat",
+        "guncelleme_zamani": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "toplam_hata": len(data.get("index_hatalari", {})) + len(data.get("fetch_hatalari", {})),
+        "index_hatalari": data.get("index_hatalari", {}),
+        "fetch_hatalari": data.get("fetch_hatalari", {}),
+    }
     try:
         with tmp_path.open("w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+            json.dump(payload, f, ensure_ascii=False, indent=2)
         tmp_path.replace(hata_path)
     except Exception as e:
         log(f"[HATA] hata.json kaydedilemedi: {e}")

@@ -316,9 +316,11 @@ def hatali_belgeleri_yeniden_indir(
                         hata_kaydedici.detay_hatasi_sil(rapor_url)
                         print(f"  [+] Detay sayfası kurtarıldı ({bulunan} PDF bulundu).")
                     else:
+                        uyari_msg = "Detay sayfasında geçerli bir PDF bağlantısı bulunamadı."
+                        print(f"  [-] {uyari_msg} ({rapor_url})")
                         hata_kaydedici.detay_hatasi_ekle(
                             rapor_url,
-                            "Detay sayfasında geçerli bir PDF bağlantısı bulunamadı.",
+                            uyari_msg,
                             kaynak_meta=kaynak_meta
                         )
                 except Exception as e:

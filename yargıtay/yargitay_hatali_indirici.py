@@ -203,6 +203,7 @@ class YargitayHataliIndirici(YargitayScraper2):
                         "response_text": json.dumps(karar, ensure_ascii=False) if isinstance(karar, dict) else str(karar),
                         "kalici_hata": False
                     }
+                    logger.error(f"[HATA] {date_str}: {missing_err['error_msg']}")
                     self.record_failed_decision(synthetic_id, date_str, missing_err, karar_obj=karar if isinstance(karar, dict) else None)
                     continue
                 if dec_id in self.downloaded_ids:

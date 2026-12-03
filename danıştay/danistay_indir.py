@@ -35,7 +35,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 logging.basicConfig(
     level=logging.INFO,
-    format="[%(asctime)s] [%(levelname)s] %(message)s",
+    format="[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s",
     datefmt="%H:%M:%S"
 )
 logger = logging.getLogger("Danistay")
@@ -316,9 +316,21 @@ class DanistayScraper2:
 
     def _save_hata_json(self, data: Dict[str, Any]):
         try:
+            payload = {
+                "modul": "Danistay",
+                "guncelleme_zamani": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "toplam_hata": (
+                    len(data.get("hatali_kararlar", {}))
+                    + len(data.get("hatali_sayfalar", {}))
+                    + len(data.get("eksik_gunler", {}))
+                ),
+                "hatali_kararlar": data.get("hatali_kararlar", {}),
+                "hatali_sayfalar": data.get("hatali_sayfalar", {}),
+                "eksik_gunler": data.get("eksik_gunler", {}),
+            }
             tmp_path = f"{self.hata_json_path}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(payload, f, ensure_ascii=False, indent=2)
             os.replace(tmp_path, self.hata_json_path)
         except Exception as e:
             logger.error(f"hata.json kaydedilirken hata oluştu: {e}")
@@ -914,6 +926,15 @@ class DanistayScraper2:
                         f"ID {doc_id} | {esas_no} | {karar_no}"
                     )
                 else:
+                    save_err = {
+                        "status_code": 200,
+                        "error_msg": "Karar dosyaya kaydedilemedi (save_decision_file None döndü)",
+                        "exception": None,
+                        "response_text": json.dumps(detay_resp, ensure_ascii=False),
+                        "kalici_hata": False
+                    }
+                    logger.error(f"[HATA] Karar diske kaydedilemedi (ID: {doc_id}) | Hata: {save_err['error_msg']}")
+                    self.record_failed_decision(doc_id, date_str, save_err, karar_obj=karar)
                     day_success = False
 
                 if max_karar and (current_total + day_total_saved) >= max_karar:

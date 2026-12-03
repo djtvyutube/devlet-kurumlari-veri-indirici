@@ -38,7 +38,7 @@ from urllib3.util.retry import Retry
 
 logging.basicConfig(
     level=logging.INFO,
-    format="[%(asctime)s] [%(levelname)s] %(message)s",
+    format="[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s",
     datefmt="%H:%M:%S"
 )
 logger = logging.getLogger("AYM")
@@ -350,9 +350,21 @@ class AnayasaMahkemesiScraper:
 
     def _save_hata_json(self, data: Dict[str, Any]):
         try:
+            payload = {
+                "modul": "AYM",
+                "guncelleme_zamani": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "toplam_hata": (
+                    len(data.get("hatali_kararlar", {}))
+                    + len(data.get("hatali_sayfalar", {}))
+                    + len(data.get("eksik_gunler", {}))
+                ),
+                "hatali_kararlar": data.get("hatali_kararlar", {}),
+                "hatali_sayfalar": data.get("hatali_sayfalar", {}),
+                "eksik_gunler": data.get("eksik_gunler", {}),
+            }
             tmp_path = f"{self.hata_json_path}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(payload, f, ensure_ascii=False, indent=2)
             os.replace(tmp_path, self.hata_json_path)
         except Exception as e:
             logger.error(f"hata.json kaydedilirken hata oluştu: {e}")
@@ -722,6 +734,7 @@ class AnayasaMahkemesiScraper:
                     "exception": None,
                     "response_text": json.dumps(sonuc, ensure_ascii=False)
                 }
+                logger.error(f"[HATA] {tarih_iso} - Sayfa {page}: {schema_err['error_msg']} | Yanıt: {schema_err['response_text']}")
                 self.record_failed_search_page(tarih_iso, page, schema_err, page_size=eff_page_size)
                 break
 

@@ -274,7 +274,8 @@ def sunucu_ham_html_indir(url: str, headers: Optional[Dict[str, str]] = None) ->
         req = urllib.request.Request(url, headers=istek_headers)
         with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.read()
-    except Exception:
+    except Exception as e:
+        print(f"    [UYARI] Ham HTML doğrudan indirilemedi ({url}): {type(e).__name__}: {e}")
         return None
 
 
@@ -487,7 +488,21 @@ class HataKaydedici:
         return veri
 
     def _yaz(self, veri: Dict[str, Any]):
-        _save_json_atomic(self.hata_dosyasi, veri)
+        payload = {
+            "modul": "BelgeIndirici",
+            "guncelleme_zamani": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "toplam_hata": (
+                len(veri.get("kategori_hatalari", {}))
+                + len(veri.get("detay_sayfasi_hatalari", {}))
+                + len(veri.get("indirme_hatalari", {}))
+                + len(veri.get("kritik_hatalar", []))
+            ),
+            "kategori_hatalari": veri.get("kategori_hatalari", {}),
+            "detay_sayfasi_hatalari": veri.get("detay_sayfasi_hatalari", {}),
+            "indirme_hatalari": veri.get("indirme_hatalari", {}),
+            "kritik_hatalar": veri.get("kritik_hatalar", []),
+        }
+        _save_json_atomic(self.hata_dosyasi, payload)
 
     def kategori_hatasi_ekle(
         self,

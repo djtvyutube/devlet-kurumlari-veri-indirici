@@ -221,6 +221,7 @@ class DanistayHataliIndirici(DanistayScraper2):
                         "response_text": json.dumps(karar, ensure_ascii=False) if isinstance(karar, dict) else str(karar),
                         "kalici_hata": False
                     }
+                    logger.error(f"[HATA] {date_str}: {missing_err['error_msg']}")
                     self.record_failed_decision(synthetic_id, date_str, missing_err, karar_obj=karar if isinstance(karar, dict) else None)
                     continue
                 if doc_id in self.downloaded_ids:
@@ -366,6 +367,15 @@ class DanistayHataliIndirici(DanistayScraper2):
                 logger.info(f"  [+] Kurtarıldı: ID {dec_id} -> {saved_path}")
             else:
                 still_failed += 1
+                save_err = {
+                    "status_code": 200,
+                    "error_msg": "Karar dosyaya kaydedilemedi (save_decision_file None döndü)",
+                    "exception": None,
+                    "response_text": json.dumps(detail_resp, ensure_ascii=False),
+                    "kalici_hata": False
+                }
+                logger.error(f"  [HATA] Karar diske kaydedilemedi (ID: {dec_id}) | Hata: {save_err['error_msg']}")
+                self.record_failed_decision(dec_id, date_str, save_err, karar_obj=karar_obj)
 
             time.sleep(self.delay)
 
